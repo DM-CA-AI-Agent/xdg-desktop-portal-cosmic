@@ -119,7 +119,8 @@ pub(crate) fn run() -> anyhow::Result<()> {
         .enable_all()
         .build()?;
     let wayland = wayland_client::Connection::connect_to_env()?;
-    let wayland_helper = WaylandHelper::new(wayland);
+    let wayland_helper = WaylandHelper::new(wayland.clone());
+    read_wayland_events(wayland)?;
     let tokio = runtime.handle().clone();
 
     gpui_platform::application()
@@ -152,5 +153,24 @@ pub(crate) fn run() -> anyhow::Result<()> {
             })
             .detach();
         });
+    Ok(())
+}
+
+/// Reads the capture connection's socket. The shared helper only dispatches what another thread has
+/// read: in the libcosmic portal that is iced's event loop. Without this, captures never finish.
+fn read_wayland_events(connection: wayland_client::Connection) -> std::io::Result<()> {
+    struct Reader;
+    std::thread::Builder::new()
+        .name("wayland-reader".into())
+        .spawn(move || {
+            let mut queue = connection.new_event_queue::<Reader>();
+            loop {
+                // Nothing is ever queued here; the call is for the socket read it makes.
+                if let Err(err) = queue.blocking_dispatch(&mut Reader) {
+                    tracing::error!("wayland read: {err}");
+                    break;
+                }
+            }
+        })?;
     Ok(())
 }

@@ -21,7 +21,7 @@ bin-dst := absolute_path(clean(rootdir / libexecdir)) / name
 
 # Which front end is built and installed: 'gpui' for the one in gpui/, which needs
 # the cosmic-epoch-gpui checkout around it, or 'iced' for the libcosmic one.
-ui := env('COSMIC_UI', 'iced')
+ui := env('COSMIC_UI', 'gpui')
 gpui-target := absolute_path(env('CARGO_TARGET_DIR', 'target')) / 'gpui'
 install-src := if ui == 'gpui' { gpui-target / 'release' / 'xdg-desktop-portal-cosmic' } else { cargo-target-dir / 'release' / name }
 
