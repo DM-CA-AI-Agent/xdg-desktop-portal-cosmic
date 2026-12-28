@@ -1823,6 +1823,7 @@ dependencies = [
  "log",
  "notify-debouncer-full",
  "open",
+ "recently-used-xbel",
  "tokio",
  "url",
  "zbus 6.5.0",

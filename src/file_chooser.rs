@@ -240,7 +240,6 @@ pub(crate) struct Args {
     pub handle: zbus::ObjectPath<'static>,
     #[allow(dead_code)]
     pub app_id: String,
-    #[allow(dead_code)]
     pub parent_window: String,
     pub title: String,
     pub options: FileChooserOptions,
@@ -387,7 +386,8 @@ fn response(filters: &[DialogFilter], selection: Selection) -> PortalResponse<Fi
 
 /// Shows the chooser and answers the request with what comes of it.
 pub(crate) fn show(args: Args, cx: &mut App) {
-    let settings = settings(args.title, &args.options);
+    let mut settings = settings(args.title, &args.options);
+    settings.parent = Some(args.parent_window);
     let filters = settings.filters.clone();
     let answer = chooser::open(settings, cx);
     cx.spawn(async move |_| {
