@@ -1785,6 +1785,7 @@ dependencies = [
  "open",
  "tokio",
  "url",
+ "zbus 6.5.0",
 ]
 
 [[package]]
