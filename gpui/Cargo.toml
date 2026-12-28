@@ -1,0 +1,57 @@
+# Its own workspace: it builds with another toolchain than the libcosmic portal.
+[workspace]
+
+[package]
+# The name of the libcosmic portal, for its translations and, later, its place.
+name = "xdg-desktop-portal-cosmic"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+description = "COSMIC's XDG desktop portal on GPUI. Becomes xdg-desktop-portal-cosmic once verified."
+
+[dependencies]
+# cosmic-gpui lives in cosmic-epoch-gpui, so this builds from inside that checkout.
+cosmic-gpui = { path = "../../cosmic-gpui" }
+cosmic-files-gpui = { path = "../../cosmic-files/gpui" }
+gpui = { git = "https://github.com/DM-CA-AI-Agent/gpui", rev = "9ad5df74c1f58dd61690dad599a6ca1905c51f5d" }
+gpui_platform = { git = "https://github.com/DM-CA-AI-Agent/gpui", rev = "9ad5df74c1f58dd61690dad599a6ca1905c51f5d", features = ["font-kit", "wayland"] }
+cosmic-portal-config = { path = "../cosmic-portal-config" }
+cosmic-config = { git = "https://github.com/pop-os/libcosmic" }
+cosmic-theme = { git = "https://github.com/pop-os/libcosmic", default-features = false }
+cosmic-protocols = { git = "https://github.com/pop-os/cosmic-protocols" }
+cosmic-client-toolkit = { git = "https://github.com/pop-os/cosmic-protocols" }
+cosmic-bg-config = { git = "https://github.com/pop-os/cosmic-bg" }
+freedesktop-desktop-entry = "0.8"
+anyhow = "1"
+ashpd = { version = "0.13", features = ["screencast"] }
+futures = "0.3"
+image = "0.25"
+memmap2 = "0.9"
+pipewire = { version = "0.10", features = ["v0_3_33"] }
+pipewire-sys = "0.10"
+spa_sys = { package = "libspa-sys", version = "0.10" }
+png = "0.18"
+reis = { version = "0.7", features = ["tokio"] }
+rustix = { version = "1.1", features = ["fs", "time"] }
+zbus = { version = "6.5", default-features = false, features = ["tokio"] }
+gbm = "0.18"
+wayland-protocols = "0.32"
+wayland-client = "0.31"
+dirs = "7"
+jiff = "1"
+url = "2.5"
+tempfile = "3"
+serde = { version = "1", features = ["derive"] }
+tokio = { version = "1", features = ["fs", "macros", "net", "rt-multi-thread", "sync"] }
+tracing = "0.1"
+tracing-journald = "0.3"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+log-panics = { version = "2.1", features = ["with-backtrace"] }
+uuid = { version = "1", features = ["v5"] }
+i18n-embed = { version = "0.16", features = ["fluent-system", "desktop-requester"] }
+i18n-embed-fl = "0.10"
+rust-embed = "8"
+
+[profile.dev]
+opt-level = 1
