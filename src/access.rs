@@ -1,21 +1,17 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! The access portal.
+
 #![allow(dead_code, unused_variables)]
 
-use cosmic::iced::keyboard::Key;
-use cosmic::iced::keyboard::key::Named;
-use cosmic::iced::platform_specific::shell::commands::layer_surface::destroy_layer_surface;
-use cosmic::iced::runtime::platform_specific::wayland::layer_surface::{
-    IcedOutput, SctkLayerSurfaceSettings,
-};
-use cosmic::iced::widget::{column, row};
-use cosmic::iced::{Alignment, window};
-use cosmic::widget::autosize::autosize;
-use cosmic::widget::{self, Column, Id, button, dropdown, icon, text};
+use cosmic_gpui::{Button, ButtonKind, CosmicTheme, lookup_icon, rgba};
+use gpui::prelude::*;
+use gpui::{AnyElement, Context, FocusHandle, IntoElement, Render, Window, div, px};
 use std::collections::HashMap;
 use tokio::sync::mpsc::Sender;
 
-use crate::app::CosmicPortal;
+use crate::dialog::{self, Card, Key, Reply};
 use crate::wayland::WaylandHelper;
-use crate::widget::keyboard_wrapper::KeyboardWrapper;
 use crate::{PortalResponse, fl, subscription};
 
 //(ID returned with the response, choices (ID, label), label, initial selection or "" meaning the portal should choose)
@@ -67,13 +63,6 @@ impl Access {
             "Access dialog {app_id} {parent_window} {title} {subtitle} {body} {options:?}"
         );
         let (tx, mut rx) = tokio::sync::mpsc::channel(1);
-        // `widget::dialog` needs a slice of labels
-        let choice_labels: Vec<Vec<String>> = options
-            .choices
-            .iter()
-            .flatten()
-            .map(|(_, _, choices, _)| choices.iter().map(|(_, label)| label.clone()).collect())
-            .collect();
         let active_choices = options
             .choices
             .iter()
@@ -99,9 +88,7 @@ impl Access {
                 body: body.to_string(),
                 options,
                 active_choices,
-                choice_labels,
                 tx,
-                access_id: window::Id::NONE,
             }))
             .await
         {
@@ -115,17 +102,7 @@ impl Access {
     }
 }
 
-#[derive(Debug, Clone)]
-pub enum Msg {
-    Allow,
-    /// unlike `Cancel` (Escape), reports the choices too
-    Deny,
-    Cancel,
-    Choice(usize, usize),
-    Toggle(usize, bool),
-}
-
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub(crate) struct AccessDialogArgs {
     pub handle: zbus::ObjectPath<'static>,
     pub app_id: String,
@@ -135,223 +112,172 @@ pub(crate) struct AccessDialogArgs {
     pub body: String,
     pub options: AccessDialogOptions,
     pub active_choices: HashMap<String, String>,
-    pub choice_labels: Vec<Vec<String>>,
     pub tx: Sender<PortalResponse<AccessDialogResult>>,
-    pub access_id: window::Id,
 }
 
-impl AccessDialogArgs {
-    pub(crate) fn get_surface(&mut self) -> cosmic::Task<cosmic::Action<crate::app::Msg>> {
-        // `options.modal` is ignored for now, the toplevel-window path rendered a broken, unclickable dialog
-        let id = window::Id::unique();
-        self.access_id = id;
-        cosmic::surface::surface_task::<crate::app::Msg>(
-            cosmic::surface::action::simple_layer_shell::<crate::app::Msg>(
-                Default::default,
-                move || {
-                    SctkLayerSurfaceSettings {
-                    id,
-                    layer: cosmic_client_toolkit::sctk::shell::wlr_layer::Layer::Top,
-                    keyboard_interactivity:
-                        cosmic_client_toolkit::sctk::shell::wlr_layer::KeyboardInteractivity::OnDemand,
-                    input_zone: None,
-                    anchor: cosmic_client_toolkit::sctk::shell::wlr_layer::Anchor::empty(),
-                    output: IcedOutput::Active,
-                    namespace: "access portal".to_string(),
-                    ..Default::default()
-                }
-                },
-                None::<fn() -> cosmic::Element<'static, cosmic::Action<crate::app::Msg>>>,
-            ),
-        )
-    }
-
-    pub(crate) fn destroy_surface(&self) -> cosmic::Task<cosmic::Action<crate::app::Msg>> {
-        destroy_layer_surface(self.access_id)
-    }
+/// The dialog asking whether an app may have some access.
+pub(crate) struct AccessDialog {
+    args: AccessDialogArgs,
+    reply: Reply<PortalResponse<AccessDialogResult>>,
+    /// The choice whose options are listed.
+    expanded: Option<usize>,
+    focus: FocusHandle,
 }
 
-pub(crate) fn view(portal: &CosmicPortal) -> cosmic::Element<'_, Msg> {
-    let spacing = portal.core.system_theme().cosmic().spacing;
-    let Some(args) = portal.access_args.as_ref() else {
-        return text("Oops, no access dialog args").into();
-    };
-
-    let choices = &args.options.choices.as_deref().unwrap_or(&[]);
-    let mut options = Vec::with_capacity(choices.len());
-    for (i, ((id, label, choices, initial), choice_labels)) in
-        choices.iter().zip(&args.choice_labels).enumerate()
-    {
-        if choices.is_empty() {
-            let checked = args.active_choices.get(id).is_some_and(|v| v == "true");
-            let checkbox = widget::checkbox(checked)
-                .label(label.as_str())
-                .on_toggle(move |b| Msg::Toggle(i, b));
-            options.push(checkbox.into());
-            continue;
+impl AccessDialog {
+    pub fn new(args: AccessDialogArgs, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let focus = cx.focus_handle();
+        window.focus(&focus, cx);
+        let reply = Reply::new(args.tx.clone(), || PortalResponse::Cancelled);
+        Self {
+            args,
+            reply,
+            expanded: None,
+            focus,
         }
-        let label = text(label);
-        let active_choice = args
-            .active_choices
-            .get(id)
-            .and_then(|choice_id| choices.iter().position(|(x, _)| x == choice_id));
-        let dropdown = dropdown(choice_labels, active_choice, move |j| Msg::Choice(i, j));
-        options.push(row![label, dropdown].into());
     }
 
-    let options = Column::with_children(options)
-        .spacing(spacing.space_xxs as f32) // space_l
-        .align_x(Alignment::Center);
-
-    let icon = icon::Icon::from(
-        icon::from_name(
-            args.options
-                .icon
-                .as_ref()
-                .map_or("image-missing", |name| name.as_str()),
-        )
-        .size(64),
-    );
-
-    let control = column![text(args.body.as_str()), options].spacing(spacing.space_m as f32);
-
-    let cancel_button = button::text(
-        args.options
-            .deny_label
-            .clone()
-            .unwrap_or_else(|| fl!("cancel")),
-    )
-    .on_press(Msg::Deny);
-
-    let allow_button = button::text(
-        args.options
-            .grant_label
-            .clone()
-            .unwrap_or_else(|| fl!("allow")),
-    )
-    .on_press(Msg::Allow)
-    .class(cosmic::theme::Button::Suggested);
-
-    let content = KeyboardWrapper::new(
-        widget::dialog()
-            .title(&args.title)
-            .body(&args.subtitle)
-            .control(control)
-            .icon(icon)
-            .secondary_action(cancel_button)
-            .primary_action(allow_button),
-        |key, _| match key {
-            Key::Named(Named::Enter) => Some(Msg::Allow),
-            Key::Named(Named::Escape) => Some(Msg::Cancel),
-            _ => None,
-        },
-    );
-
-    autosize(content, Id::new(args.app_id.clone()))
-        .min_width(1.)
-        .min_height(1.)
-        .into()
-}
-
-pub fn update_msg(
-    portal: &mut CosmicPortal,
-    msg: Msg,
-) -> cosmic::Task<cosmic::Action<crate::app::Msg>> {
-    match msg {
-        Msg::Allow => {
-            let Some(args) = portal.access_args.take() else {
-                return cosmic::Task::none();
-            };
-            let tx = args.tx.clone();
-            let choices = args.active_choices.clone().into_iter().collect();
-            cosmic::Task::batch([
-                cosmic::task::future::<(), ()>(async move {
-                    _ = tx
-                        .send(PortalResponse::Success(AccessDialogResult { choices }))
-                        .await;
-                })
-                .discard(),
-                args.destroy_surface().discard(),
-            ])
+    fn result(&self) -> AccessDialogResult {
+        AccessDialogResult {
+            choices: self.args.active_choices.clone().into_iter().collect(),
         }
-        Msg::Deny => {
-            let Some(args) = portal.access_args.take() else {
-                return cosmic::Task::none();
-            };
-            let tx = args.tx.clone();
-            let choices = args.active_choices.clone().into_iter().collect();
-            cosmic::Task::batch([
-                cosmic::task::future::<(), ()>(async move {
-                    _ = tx
-                        .send(PortalResponse::CancelledWith(AccessDialogResult {
-                            choices,
+    }
+
+    /// Grants the access, or refuses it while still reporting the choices.
+    fn answer(&mut self, allow: bool, window: &mut Window) {
+        let result = self.result();
+        self.reply.send(if allow {
+            PortalResponse::Success(result)
+        } else {
+            PortalResponse::CancelledWith(result)
+        });
+        window.remove_window();
+    }
+
+    /// Escape, which reports no choices.
+    fn cancel(&mut self, window: &mut Window) {
+        self.reply.send(PortalResponse::Cancelled);
+        window.remove_window();
+    }
+
+    /// A checkbox for a choice without options, otherwise the options in a list
+    /// which opens in place.
+    fn choice(&self, i: usize, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (id, label, options, _) = self.args.options.choices.as_ref()?.get(i)?;
+        let current = self.args.active_choices.get(id);
+        if options.is_empty() {
+            let checked = current.is_some_and(|v| v == "true");
+            let id = id.clone();
+            return Some(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        cosmic_gpui::switch(("check", i), checked, cx).on_click(cx.listener(
+                            move |this, _, _, cx| {
+                                this.args
+                                    .active_choices
+                                    .insert(id.clone(), (!checked).to_string());
+                                cx.notify();
+                            },
+                        )),
+                    )
+                    .child(label.clone())
+                    .into_any_element(),
+            );
+        }
+        let chosen = current
+            .and_then(|wanted| options.iter().find(|(x, _)| x == wanted))
+            .map_or_else(|| "—".to_owned(), |(_, label)| label.clone());
+        let open = self.expanded == Some(i);
+        let row = div()
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .child(label.clone())
+            .child(
+                Button::new(("choice", i), format!("{chosen} ▾")).on_click(cx.listener(
+                    move |this, _, _, cx| {
+                        this.expanded = (this.expanded != Some(i)).then_some(i);
+                        cx.notify();
+                    },
+                )),
+            );
+        let list = open.then(|| {
+            div()
+                .flex()
+                .flex_col()
+                .children(options.iter().enumerate().map(|(j, (option, text))| {
+                    let (id, option) = (id.clone(), option.clone());
+                    Button::new(("option", j), text.clone())
+                        .kind(ButtonKind::Text)
+                        .selected(current == Some(&option))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.args.active_choices.insert(id.clone(), option.clone());
+                            this.expanded = None;
+                            cx.notify();
                         }))
-                        .await;
-                })
-                .discard(),
-                args.destroy_surface().discard(),
-            ])
-        }
-        Msg::Cancel => {
-            let Some(args) = portal.access_args.take() else {
-                return cosmic::Task::none();
-            };
-            let tx = args.tx.clone();
-            cosmic::Task::batch([
-                cosmic::task::future::<(), ()>(async move {
-                    _ = tx
-                        .send(PortalResponse::Cancelled::<AccessDialogResult>)
-                        .await;
-                })
-                .discard(),
-                args.destroy_surface().discard(),
-            ])
-        }
-        Msg::Toggle(i, checked) => {
-            let Some(args) = portal.access_args.as_mut() else {
-                return cosmic::Task::none();
-            };
-            if let Some(choice) = args.options.choices.as_ref().and_then(|x| x.get(i)) {
-                args.active_choices
-                    .insert(choice.0.clone(), checked.to_string());
-            }
-            cosmic::iced::Task::none()
-        }
-        Msg::Choice(i, j) => {
-            let Some(args) = portal.access_args.as_mut() else {
-                return cosmic::Task::none();
-            };
-            if let Some(choice) = args.options.choices.as_ref().and_then(|x| x.get(i))
-                && let Some((option_id, _)) = choice.2.get(j)
-            {
-                args.active_choices
-                    .insert(choice.0.clone(), option_id.clone());
-            }
-            cosmic::iced::Task::none()
-        }
+                }))
+        });
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .child(row)
+                .children(list)
+                .into_any_element(),
+        )
     }
 }
-pub fn update_args(
-    portal: &mut CosmicPortal,
-    mut msg: AccessDialogArgs,
-) -> cosmic::Task<cosmic::Action<crate::app::Msg>> {
-    let mut cmds = Vec::with_capacity(2);
-    if let Some(args) = portal.access_args.take() {
-        // destroy surface and recreate
-        cmds.push(args.destroy_surface());
-        // send cancelled response
-        cmds.push(
-            cosmic::task::future::<(), ()>(async move {
-                let _ = args
-                    .tx
-                    .send(PortalResponse::Cancelled::<AccessDialogResult>)
-                    .await;
-            })
-            .discard(),
-        );
-    }
 
-    cmds.push(msg.get_surface());
-    portal.access_args = Some(msg);
-    cosmic::iced::Task::batch(cmds)
+impl Render for AccessDialog {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let choices = self.args.options.choices.as_ref().map_or(0, Vec::len);
+        let mut controls = Vec::new();
+        if !self.args.body.is_empty() {
+            controls.push(cosmic_gpui::body(self.args.body.clone()).into_any_element());
+        }
+        controls.extend((0..choices).filter_map(|i| self.choice(i, cx)));
+        let color = rgba(CosmicTheme::get(cx).background(false).on);
+        let icon = self
+            .args
+            .options
+            .icon
+            .as_deref()
+            .and_then(lookup_icon)
+            .or_else(|| lookup_icon("image-missing"))
+            .map(|path| cosmic_gpui::icon(path, px(64.0), color));
+        let deny = self.args.options.deny_label.clone();
+        let grant = self.args.options.grant_label.clone();
+        let buttons = vec![
+            Button::new("deny", deny.unwrap_or_else(|| fl!("cancel")))
+                .on_click(cx.listener(|this, _, window, _| this.answer(false, window)))
+                .into_any_element(),
+            Button::new("allow", grant.unwrap_or_else(|| fl!("allow")))
+                .kind(ButtonKind::Suggested)
+                .on_click(cx.listener(|this, _, window, _| this.answer(true, window)))
+                .into_any_element(),
+        ];
+        let card = dialog::card(
+            Card {
+                title: self.args.title.clone().into(),
+                body: self.args.subtitle.clone().into(),
+                icon,
+                controls,
+                tertiary: None,
+                buttons,
+            },
+            cx,
+        );
+        card.track_focus(&self.focus)
+            .on_key_down(cx.listener(|this, event, window, cx| {
+                match dialog::key(event, &this.focus, window, cx) {
+                    Some(Key::Accept) => this.answer(true, window),
+                    Some(Key::Cancel) => this.cancel(window),
+                    None => {}
+                }
+            }))
+    }
 }

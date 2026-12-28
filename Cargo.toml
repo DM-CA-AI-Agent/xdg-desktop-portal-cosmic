@@ -3,97 +3,68 @@ name = "xdg-desktop-portal-cosmic"
 version = "1.12.0"
 edition = "2024"
 license = "GPL-3.0-or-later"
-rust-version = "1.95.0"
-
-[features]
-default = ["systemd"]
-wgpu = ["libcosmic/wgpu"]
-systemd = ["dep:tracing-journald"]
+rust-version = "1.100.0"
+publish = false
 
 [workspace]
 members = ["cosmic-portal-config"]
-
-[dependencies]
-anyhow = "1.0.105"
-ashpd = { version = "0.13", features = ["screencast"] }
-cosmic-files = { git = "https://github.com/pop-os/cosmic-files", default-features = false, features = [
-    "gvfs",
-    "wayland",
-] }
-cosmic-protocols = { git = "https://github.com/pop-os/cosmic-protocols" }
-cosmic-client-toolkit = { git = "https://github.com/pop-os/cosmic-protocols" }
-futures = "0.3"
-image = "0.25"
-cosmic-bg-config = { git = "https://github.com/pop-os/cosmic-bg" }
-cosmic-portal-config = { path = "./cosmic-portal-config" }
-memmap2 = "0.9.12"
-pipewire = { version = "0.10", features = ["v0_3_33"] }
-pipewire-sys = "0.10"
-spa_sys = { package = "libspa-sys", version = "0.10" }
-png = "0.18"
-reis = { version = "0.7", features = ["tokio"] }
-rustix = { version = "1.1", features = ["fs", "time"] }
-# spa_sys = { package = "libspa-sys", git = "https://github.com/pop-os/pipewire-rs" }
-zbus = { version = "6.5.0", default-features = false, features = ["tokio"] }
-gbm = "0.18.0"
-wayland-protocols = "0.32.13"
-dirs = "7.0.0"
-jiff = "1.0.3"
-url = "2.5"
-# i18n
-i18n-embed = { version = "0.16", features = [
-    "fluent-system",
-    "desktop-requester",
-] }
-i18n-embed-fl = "0.10"
-rust-embed = "8.14.0"
-# Workspace
-cosmic-config.workspace = true
-serde.workspace = true
-tempfile = "3.27.0"
-tokio = { version = "1.54.1", features = ["macros", "net", "rt", "sync"] }
-wayland-client = { version = "0.31.15" }
-tracing = "0.1.44"
-tracing-journald = { version = "0.3.2", optional = true }
-tracing-subscriber = "0.3.23"
-log-panics = { version = "2.1.0", features = ["with-backtrace"] }
-
-[dependencies.libcosmic]
-git = "https://github.com/pop-os/libcosmic"
-# TODO: a11y feature crashes file chooser dialog
-default-features = false
-features = [
-    "autosize",
-    "dbus-config",
-    "desktop",
-    "multi-window",
-    "tokio",
-    "wayland",
-    "wgpu",
-    "winit",
-]
 
 [workspace.dependencies]
 cosmic-config = { git = "https://github.com/pop-os/libcosmic" }
 log = "0.4.35"
 serde = "1.0.229"
 
+[dependencies]
+# cosmic-gpui lives in cosmic-epoch-gpui, so this builds from inside that checkout.
+cosmic-gpui = { path = "../cosmic-gpui" }
+cosmic-files-gpui = { path = "../cosmic-files/gpui" }
+gpui = { git = "https://github.com/DM-CA-AI-Agent/gpui", rev = "722d2d5dae322eef0113fd54f5fcdf5746791f36" }
+gpui_platform = { git = "https://github.com/DM-CA-AI-Agent/gpui", rev = "722d2d5dae322eef0113fd54f5fcdf5746791f36", features = ["font-kit", "wayland"] }
+cosmic-portal-config = { path = "./cosmic-portal-config" }
+cosmic-config.workspace = true
+cosmic-theme = { git = "https://github.com/pop-os/libcosmic", default-features = false }
+cosmic-protocols = { git = "https://github.com/pop-os/cosmic-protocols" }
+cosmic-client-toolkit = { git = "https://github.com/pop-os/cosmic-protocols" }
+cosmic-bg-config = { git = "https://github.com/pop-os/cosmic-bg" }
+freedesktop-desktop-entry = "0.8"
+anyhow = "1"
+ashpd = { version = "0.13", features = ["screencast"] }
+futures = "0.3"
+image = "0.25"
+memmap2 = "0.9"
+pipewire = { version = "0.10", features = ["v0_3_33"] }
+pipewire-sys = "0.10"
+spa_sys = { package = "libspa-sys", version = "0.10" }
+png = "0.18"
+reis = { version = "0.7", features = ["tokio"] }
+rustix = { version = "1.1", features = ["fs", "time"] }
+zbus = { version = "6.5", default-features = false, features = ["tokio"] }
+gbm = "0.18"
+wayland-protocols = "0.32"
+wayland-client = "0.31"
+dirs = "7"
+jiff = "1"
+url = "2.5"
+tempfile = "3"
+serde.workspace = true
+tokio = { version = "1", features = ["fs", "macros", "net", "rt-multi-thread", "sync"] }
+tracing = "0.1"
+tracing-journald = "0.3"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+log-panics = { version = "2.1", features = ["with-backtrace"] }
+uuid = { version = "1", features = ["v5"] }
+i18n-embed = { version = "0.16", features = ["fluent-system", "desktop-requester"] }
+i18n-embed-fl = "0.10"
+rust-embed = "8"
+
 [dev-dependencies]
 ashpd = { version = "0.13", features = ["file_chooser", "screencast"] }
-gst = { package = "gstreamer", version = "0.25.4" }
 clap = { version = "4.6.9", features = ["derive"] }
-
-# [patch."https://github.com/pop-os/libcosmic"]
-# libcosmic = { git = "https://github.com/pop-os/libcosmic//", branch = "theme-v2" }
-# cosmic-config = { git = "https://github.com/pop-os/libcosmic//", branch = "theme-v2" }
-# iced_futures = { git = "https://github.com/pop-os/libcosmic//", branch = "theme-v2" }
-# libcosmic = { path = "../libcosmic" }
-# cosmic-config = { path = "../libcosmic/cosmic-config" }
-# cosmic-theme = { path = "../libcosmic/cosmic-theme" }
+gst = { package = "gstreamer", version = "0.25.4" }
 
 [profile.release]
 opt-level = 3
 lto = "thin"
 
 [profile.dev]
-opt-level = 3
+opt-level = 1

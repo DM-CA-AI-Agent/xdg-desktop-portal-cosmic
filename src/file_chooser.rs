@@ -1,18 +1,18 @@
-use cosmic::iced::window;
-use cosmic::{action, widget};
-use cosmic_files::dialog::{
-    DialogChoice, DialogChoiceOption, DialogFilter, DialogFilterPattern, DialogKind, DialogMessage,
-    DialogResult, DialogSettings,
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! The file chooser portal. The window is cosmic-files' chooser.
+
+use cosmic_files_gpui::chooser::{
+    self, ChooserSettings, DialogChoice, DialogChoiceOption, DialogFilter, DialogFilterPattern,
+    DialogKind, Selection,
 };
+use gpui::App;
 use std::ffi::OsString;
 use std::os::unix::ffi::OsStringExt;
 use std::path::PathBuf;
 use tokio::sync::mpsc::Sender;
 
-use crate::app::{CosmicPortal, Msg as AppMsg};
 use crate::{PortalResponse, subscription};
-
-pub(crate) type Dialog = cosmic_files::dialog::Dialog<Msg>;
 
 type Choices = Vec<(String, String, Vec<(String, String)>, String)>;
 type Filter = (String, Vec<(u32, String)>);
@@ -234,13 +234,7 @@ impl FileChooser {
     }
 }
 
-#[derive(Debug, Clone)]
-pub enum Msg {
-    DialogMessage(DialogMessage),
-    DialogResult(DialogResult),
-}
-
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub(crate) struct Args {
     #[allow(dead_code)]
     pub handle: zbus::ObjectPath<'static>,
@@ -253,166 +247,17 @@ pub(crate) struct Args {
     pub tx: Sender<PortalResponse<FileChooserResult>>,
 }
 
-fn map_msg(id: window::Id, message: cosmic::Action<Msg>) -> cosmic::Action<AppMsg> {
-    message.map(move |msg| AppMsg::FileChooser(id, msg))
-}
-
-pub(crate) fn view(portal: &CosmicPortal, id: window::Id) -> cosmic::Element<'_, AppMsg> {
-    match portal.file_choosers.get(&id) {
-        Some((_args, dialog)) => dialog.view(id).map(move |msg| AppMsg::FileChooser(id, msg)),
-        None => {
-            if let Some((_args, dialog)) = portal
-                .file_choosers
-                .values()
-                .find(|(_args, dialog)| dialog.contains_surface(&id))
-            {
-                return dialog.view(id).map(move |msg| AppMsg::FileChooser(id, msg));
-            }
-            widget::text(format!("no file chooser dialog with ID {id:?}")).into()
-        }
-    }
-}
-
-fn file_chooser_update_msg(
-    args: Args,
-    dialog: Dialog,
-    dialog_res: DialogResult,
-) -> cosmic::Task<cosmic::Action<AppMsg>> {
-    tracing::debug!("file chooser result {:?}", dialog_res);
-    let response = match dialog_res {
-        DialogResult::Cancel => PortalResponse::Cancelled,
-        DialogResult::Open(paths) => {
-            let mut uris = Vec::with_capacity(paths.len());
-            for path in paths {
-                match url::Url::from_file_path(&path) {
-                    Ok(url) => uris.push(url.to_string()),
-                    Err(()) => {
-                        tracing::error!("failed to convert to URL: {:?}", path);
-                    }
-                }
-            }
-
-            if uris.is_empty() {
-                // Return error if URIs is empty, likely as a result of failing to convert paths
-                PortalResponse::Other
-            } else {
-                let dialog_choices = dialog.choices();
-                let mut choices = Vec::with_capacity(dialog_choices.len());
-                for choice in dialog_choices.iter() {
-                    match choice {
-                        DialogChoice::CheckBox { id, value, .. } => {
-                            choices.push((
-                                id.clone(),
-                                if *value { "true" } else { "false" }.to_string(),
-                            ));
-                        }
-                        DialogChoice::ComboBox {
-                            id,
-                            options,
-                            selected,
-                            ..
-                        } => {
-                            // If nothing is selected, fall back to the first selection
-                            let option_i = selected.unwrap_or(0);
-                            if let Some(option) = options.get(option_i) {
-                                choices.push((id.clone(), option.id.clone()));
-                            }
-                        }
-                    }
-                }
-
-                let (filters, filter_selected) = dialog.filters();
-                let mut current_filter = None;
-                if let Some(filter_i) = filter_selected
-                    && let Some(filter) = filters.get(filter_i)
-                {
-                    let mut patterns = Vec::with_capacity(filter.patterns.len());
-                    for pattern in filter.patterns.iter() {
-                        patterns.push(match pattern {
-                            DialogFilterPattern::Glob(glob) => (0u32, glob.clone()),
-                            DialogFilterPattern::Mime(mime) => (1u32, mime.clone()),
-                        });
-                    }
-                    current_filter = Some((filter.label.clone(), patterns));
-                }
-
-                PortalResponse::Success(FileChooserResult {
-                    uris,
-                    choices,
-                    current_filter,
-                })
-            }
-        }
-    };
-    cosmic::Task::perform(
-        async move {
-            let _ = args.tx.send(response).await;
-            action::none()
-        },
-        |x| x,
-    )
-}
-
-pub fn update_msg(
-    portal: &mut CosmicPortal,
-    id: window::Id,
-    msg: Msg,
-) -> cosmic::Task<cosmic::Action<AppMsg>> {
-    match msg {
-        Msg::DialogMessage(dialog_msg) => match portal.file_choosers.get_mut(&id) {
-            Some((_args, dialog)) => dialog.update(dialog_msg).map(move |msg| map_msg(id, msg)),
-            None => {
-                if let Some((_args, dialog)) = portal
-                    .file_choosers
-                    .values_mut()
-                    .find(|(_args, dialog)| dialog.contains_surface(&id))
-                {
-                    return dialog.update(dialog_msg).map(move |msg| map_msg(id, msg));
-                }
-                tracing::warn!("no file chooser dialog with ID {id:?}");
-                cosmic::Task::none()
-            }
-        },
-        Msg::DialogResult(dialog_res) => match portal.file_choosers.remove(&id) {
-            Some((args, dialog)) => file_chooser_update_msg(args, dialog, dialog_res),
-            None => {
-                // if there is a dialog containing the surface
-                // remove it
-
-                let Some(k) = portal
-                    .file_choosers
-                    .iter()
-                    .find_map(|(k, (_args, dialog))| dialog.contains_surface(&id).then_some(*k))
-                else {
-                    tracing::warn!("no file chooser dialog with ID {id:?}");
-                    return cosmic::Task::none();
-                };
-
-                if let Some((args, dialog)) = portal.file_choosers.remove(&k) {
-                    return file_chooser_update_msg(args, dialog, dialog_res);
-                }
-                tracing::warn!("no file chooser dialog with ID {id:?}");
-                cosmic::Task::none()
-            }
-        },
-    }
-}
-
-pub fn update_args(portal: &mut CosmicPortal, args: Args) -> cosmic::Task<cosmic::Action<AppMsg>> {
-    let mut cmds = Vec::with_capacity(2);
-
-    let kind = match &args.options {
+fn kind(options: &FileChooserOptions) -> DialogKind {
+    match options {
         FileChooserOptions::OpenFile(options) => {
-            if options.directory.unwrap_or(false) {
-                if options.multiple.unwrap_or(false) {
-                    DialogKind::OpenMultipleFolders
-                } else {
-                    DialogKind::OpenFolder
-                }
-            } else if options.multiple.unwrap_or(false) {
-                DialogKind::OpenMultipleFiles
-            } else {
-                DialogKind::OpenFile
+            match (
+                options.directory.unwrap_or(false),
+                options.multiple.unwrap_or(false),
+            ) {
+                (true, true) => DialogKind::OpenMultipleFolders,
+                (true, false) => DialogKind::OpenFolder,
+                (false, true) => DialogKind::OpenMultipleFiles,
+                (false, false) => DialogKind::OpenFile,
             }
         }
         FileChooserOptions::SaveFile(options) => DialogKind::SaveFile {
@@ -422,81 +267,210 @@ pub fn update_args(portal: &mut CosmicPortal, args: Args) -> cosmic::Task<cosmic
             tracing::error!("{options:?} not supported");
             DialogKind::OpenFolder
         }
-    };
-    let mut settings = DialogSettings::new().kind(kind);
-    //TODO: setting app_id breaks dialog floating: .app_id(args.app_id.clone());
-    if let Some(path) = args.options.current_folder() {
-        settings = settings.path(path);
     }
+}
 
-    let (mut dialog, command) = Dialog::new(settings, Msg::DialogMessage, Msg::DialogResult);
-    cmds.push(command);
-    cmds.push(dialog.set_title(args.title.clone()));
-    if let Some(accept_label) = args.options.accept_label() {
-        dialog.set_accept_label(accept_label);
-    }
-    if let Some(xdg_choices) = args.options.choices() {
-        let mut choices = Vec::with_capacity(xdg_choices.len());
-        for (id, label, xdg_options, selected_id) in xdg_choices {
-            if xdg_options.is_empty() {
-                choices.push(DialogChoice::CheckBox {
+/// The request as the chooser takes it.
+fn settings(title: String, options: &FileChooserOptions) -> ChooserSettings {
+    let mut settings = ChooserSettings::new(kind(options));
+    settings.folder = options.current_folder();
+    settings.title = Some(title);
+    settings.accept_label = options.accept_label();
+    settings.choices = options
+        .choices()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(id, label, options, selected)| {
+            if options.is_empty() {
+                DialogChoice::CheckBox {
                     id,
                     label,
-                    value: selected_id == "true",
-                });
-            } else {
-                let mut options = Vec::with_capacity(xdg_options.len());
-                for (id, label) in xdg_options {
-                    options.push(DialogChoiceOption { id, label });
+                    value: selected == "true",
                 }
-                let selected = options.iter().position(|x| x.id == selected_id);
-                choices.push(DialogChoice::ComboBox {
+            } else {
+                let options: Vec<_> = options
+                    .into_iter()
+                    .map(|(id, label)| DialogChoiceOption { id, label })
+                    .collect();
+                let selected = options.iter().position(|x| x.id == selected);
+                DialogChoice::ComboBox {
                     id,
                     label,
                     options,
                     selected,
-                });
-            }
-        }
-        dialog.set_choices(choices);
-    }
-    {
-        let mut xdg_filters = args.options.filters().unwrap_or_default();
-        let filter_selected = match args.options.current_filter() {
-            Some(current_filter) => match xdg_filters.iter().position(|x| *x == current_filter) {
-                Some(filter_i) => Some(filter_i),
-                None => {
-                    let filter_i = 0;
-                    xdg_filters.insert(filter_i, current_filter);
-                    Some(filter_i)
                 }
-            },
+            }
+        })
+        .collect();
+
+    let mut filters = options.filters().unwrap_or_default();
+    settings.filter = match options.current_filter() {
+        Some(current) => match filters.iter().position(|x| *x == current) {
+            Some(i) => Some(i),
             None => {
-                if !xdg_filters.is_empty() {
-                    Some(0)
-                } else {
-                    None
-                }
+                filters.insert(0, current);
+                Some(0)
             }
-        };
-        let mut filters = Vec::with_capacity(xdg_filters.len());
-        for (label, xdg_patterns) in xdg_filters {
-            let mut patterns = Vec::with_capacity(xdg_patterns.len());
-            for (kind, value) in xdg_patterns {
-                patterns.push(match kind {
-                    0 => DialogFilterPattern::Glob(value),
-                    1 => DialogFilterPattern::Mime(value),
+        },
+        None => (!filters.is_empty()).then_some(0),
+    };
+    settings.filters = filters
+        .into_iter()
+        .map(|(label, patterns)| DialogFilter {
+            label,
+            patterns: patterns
+                .into_iter()
+                .filter_map(|(kind, value)| match kind {
+                    0 => Some(DialogFilterPattern::Glob(value)),
+                    1 => Some(DialogFilterPattern::Mime(value)),
                     _ => {
                         tracing::warn!("unsupported filter pattern {:?}", (kind, value));
-                        continue;
+                        None
                     }
-                });
+                })
+                .collect(),
+        })
+        .collect();
+    settings
+}
+
+/// The accepted selection as the reply. `filters` are the ones which were offered.
+fn response(filters: &[DialogFilter], selection: Selection) -> PortalResponse<FileChooserResult> {
+    let uris: Vec<String> = selection
+        .paths
+        .iter()
+        .filter_map(|path| match url::Url::from_file_path(path) {
+            Ok(url) => Some(url.to_string()),
+            Err(()) => {
+                tracing::error!("failed to convert to URL: {path:?}");
+                None
             }
-            filters.push(DialogFilter { label, patterns });
-        }
-        cmds.push(dialog.set_filters(filters, filter_selected));
+        })
+        .collect();
+    if uris.is_empty() {
+        return PortalResponse::Other;
     }
-    let id = dialog.window_id();
-    portal.file_choosers.insert(id, (args, dialog));
-    cosmic::iced::Task::batch(cmds).map(move |msg| map_msg(id, msg))
+    let choices = selection
+        .choices
+        .iter()
+        .filter_map(|choice| match choice {
+            DialogChoice::CheckBox { id, value, .. } => Some((id.clone(), value.to_string())),
+            DialogChoice::ComboBox {
+                id,
+                options,
+                selected,
+                ..
+            } => {
+                // If nothing is selected, fall back to the first selection.
+                let option = options.get(selected.unwrap_or(0))?;
+                Some((id.clone(), option.id.clone()))
+            }
+        })
+        .collect();
+    let current_filter = selection.filter.and_then(|i| filters.get(i)).map(|filter| {
+        let patterns = filter
+            .patterns
+            .iter()
+            .map(|pattern| match pattern {
+                DialogFilterPattern::Glob(glob) => (0u32, glob.clone()),
+                DialogFilterPattern::Mime(mime) => (1u32, mime.clone()),
+            })
+            .collect();
+        (filter.label.clone(), patterns)
+    });
+    PortalResponse::Success(FileChooserResult {
+        uris,
+        choices,
+        current_filter,
+    })
+}
+
+/// Shows the chooser and answers the request with what comes of it.
+pub(crate) fn show(args: Args, cx: &mut App) {
+    let settings = settings(args.title, &args.options);
+    let filters = settings.filters.clone();
+    let answer = chooser::open(settings, cx);
+    cx.spawn(async move |_| {
+        let response = match answer.await {
+            Ok(selection) => response(&filters, selection),
+            Err(_) => PortalResponse::Cancelled,
+        };
+        if args.tx.send(response).await.is_err() {
+            tracing::warn!("nobody is waiting for the chosen file any more");
+        }
+    })
+    .detach();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn open(filters: Option<Filters>, current: Option<Filter>) -> FileChooserOptions {
+        FileChooserOptions::OpenFile(OpenFileOptions {
+            accept_label: None,
+            modal: None,
+            multiple: Some(true),
+            directory: None,
+            filters,
+            current_filter: current,
+            choices: Some(vec![
+                ("box".into(), "Box".into(), Vec::new(), "true".into()),
+                (
+                    "list".into(),
+                    "List".into(),
+                    vec![("a".into(), "A".into()), ("b".into(), "B".into())],
+                    "b".into(),
+                ),
+            ]),
+            current_folder: Some(b"/tmp\0".to_vec()),
+        })
+    }
+
+    #[test]
+    fn a_request_becomes_chooser_settings() {
+        let text: Filter = (
+            "Text".into(),
+            vec![(1, "text/plain".into()), (7, "?".into())],
+        );
+        let settings = settings("Title".into(), &open(None, Some(text)));
+        assert!(matches!(settings.kind, DialogKind::OpenMultipleFiles));
+        assert_eq!(settings.folder, Some(PathBuf::from("/tmp")));
+        // A current filter that is not among the filters is added, unknown kinds are not.
+        assert_eq!(settings.filter, Some(0));
+        assert_eq!(settings.filters.len(), 1);
+        assert_eq!(settings.filters[0].patterns.len(), 1);
+    }
+
+    #[test]
+    fn a_selection_is_reported_with_its_choices_and_filter() {
+        let png: Filter = ("Images".into(), vec![(0, "*.png".into())]);
+        let settings = settings("Title".into(), &open(Some(vec![png.clone()]), None));
+        let PortalResponse::Success(result) = response(
+            &settings.filters,
+            Selection {
+                paths: vec!["/tmp/a b.png".into()],
+                filter: Some(0),
+                choices: settings.choices,
+            },
+        ) else {
+            panic!("expected success");
+        };
+        assert_eq!(result.uris, ["file:///tmp/a%20b.png"]);
+        assert_eq!(
+            result.choices,
+            [("box".into(), "true".into()), ("list".into(), "b".into())]
+        );
+        assert_eq!(result.current_filter, Some(png));
+    }
+
+    #[test]
+    fn no_paths_is_an_error() {
+        let selection = Selection {
+            paths: vec!["relative".into()],
+            filter: None,
+            choices: Vec::new(),
+        };
+        assert!(matches!(response(&[], selection), PortalResponse::Other));
+    }
 }

@@ -1,12 +1,10 @@
-// contains the subscription which sends portal events and response channels to iced.
+// SPDX-License-Identifier: GPL-3.0-or-later
 
-use std::any::TypeId;
-use std::hash::Hash;
+//! The D-Bus service. It runs on tokio and hands requests to the GPUI thread.
 
-use cosmic::cosmic_theme::palette::Srgba;
-use cosmic::iced::Subscription;
-use futures::{SinkExt, StreamExt, future};
-use tokio::sync::mpsc::Receiver;
+use cosmic_theme::palette::Srgba;
+use futures::StreamExt;
+use tokio::sync::mpsc::{Sender, UnboundedReceiver};
 use zbus::{Connection, fdo};
 
 use crate::access::Access;
@@ -16,11 +14,10 @@ use crate::screencast::ScreenCast;
 use crate::screenshot::Screenshot;
 use crate::{
     ACCENT_COLOR_KEY, APPEARANCE_NAMESPACE, COLOR_SCHEME_KEY, CONTRAST_KEY, ColorScheme, Contrast,
-    DBUS_NAME, DBUS_PATH, Settings, config, wayland,
+    DBUS_NAME, DBUS_PATH, Settings, wayland,
 };
 
-#[derive(Clone, Debug)]
-pub enum Event {
+pub(crate) enum Event {
     Access(crate::access::AccessDialogArgs),
     FileChooser(crate::file_chooser::Args),
     Screenshot(crate::screenshot::Args),
@@ -28,216 +25,147 @@ pub enum Event {
     CancelScreencast(zbus::ObjectPath<'static>),
     RemoteDesktop(crate::remote_desktop_dialog::Args),
     CancelRemoteDesktop(zbus::ObjectPath<'static>),
-    Accent(Srgba),
-    IsDark(bool),
-    HighContrast(bool),
-    Config(config::Config),
-    Init(tokio::sync::mpsc::Sender<Event>),
-    NameLost,
+    /// The bus name is gone, or could not be had.
+    Stop,
 }
 
-pub enum State {
-    Init,
-    Waiting(Connection, Receiver<Event>),
+/// What the settings portal reports about the theme.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Appearance {
+    pub dark: bool,
+    pub high_contrast: bool,
+    pub accent: Srgba,
 }
 
-pub(crate) fn portal_subscription(
-    helper: wayland::WaylandHelper,
-) -> cosmic::iced::Subscription<Event> {
-    struct ConfigSubscription;
-    struct Wrapper {
-        helper: wayland::WaylandHelper,
-    }
-    impl Hash for Wrapper {
-        fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-            std::any::TypeId::of::<wayland::WaylandHelper>().hash(state);
+impl From<&cosmic_theme::Theme> for Appearance {
+    fn from(theme: &cosmic_theme::Theme) -> Self {
+        Self {
+            dark: theme.is_dark,
+            high_contrast: theme.is_high_contrast,
+            accent: theme.accent_color(),
         }
     }
-    Subscription::batch([
-        Subscription::run_with(Wrapper { helper }, |Wrapper { helper }| {
-            let helper = helper.clone();
-            cosmic::iced::stream::channel(10, |mut output| async move {
-                let mut state = State::Init;
-                loop {
-                    if let Err(err) = process_changes(&mut state, &mut output, &helper).await {
-                        tracing::debug!("Portal Subscription Error: {:?}", err);
-                        future::pending::<()>().await;
-                    }
-                }
-            })
-        }),
-        cosmic_config::config_subscription(
-            TypeId::of::<ConfigSubscription>(),
-            config::APP_ID.into(),
-            config::CONFIG_VERSION,
-        )
-        .map(|update| {
-            for error in update.errors {
-                tracing::warn!("Error updating config: {:?}", error);
-            }
-
-            Event::Config(update.config)
-        }),
-    ])
 }
 
-pub(crate) async fn process_changes(
-    state: &mut State,
-    output: &mut futures::channel::mpsc::Sender<Event>,
+async fn connect(
     wayland_helper: &wayland::WaylandHelper,
-) -> anyhow::Result<()> {
-    match state {
-        State::Init => {
-            let (tx, rx) = tokio::sync::mpsc::channel(10);
+    settings: Settings,
+    events: &Sender<Event>,
+) -> zbus::Result<Connection> {
+    let tx = events.clone();
+    let connection = zbus::connection::Builder::session()
+        .serve_at(DBUS_PATH, Access::new(wayland_helper.clone(), tx.clone()))
+        .serve_at(DBUS_PATH, FileChooser::new(tx.clone()))
+        .serve_at(
+            DBUS_PATH,
+            RemoteDesktop::new(wayland_helper.clone(), tx.clone()),
+        )
+        .serve_at(
+            DBUS_PATH,
+            Screenshot::new(wayland_helper.clone(), tx.clone()),
+        )
+        .serve_at(
+            DBUS_PATH,
+            ScreenCast::new(wayland_helper.clone(), tx.clone()),
+        )
+        .serve_at(DBUS_PATH, settings)
+        .build()
+        .await?;
 
-            let connection = zbus::connection::Builder::session()
-                .serve_at(DBUS_PATH, Access::new(wayland_helper.clone(), tx.clone()))
-                .serve_at(DBUS_PATH, FileChooser::new(tx.clone()))
-                .serve_at(
-                    DBUS_PATH,
-                    RemoteDesktop::new(wayland_helper.clone(), tx.clone()),
-                )
-                .serve_at(
-                    DBUS_PATH,
-                    Screenshot::new(wayland_helper.clone(), tx.clone()),
-                )
-                .serve_at(
-                    DBUS_PATH,
-                    ScreenCast::new(wayland_helper.clone(), tx.clone()),
-                )
-                .serve_at(DBUS_PATH, Settings::new())
-                .build()
-                .await?;
-
-            // Create name lost stream before requesting name
-            let dbus = fdo::DBusProxy::new(&connection).await?;
-            tokio::spawn(name_lost_task(
-                dbus.receive_name_lost().await?,
-                output.clone(),
-            ));
-
-            connection.request_name(DBUS_NAME).await?;
-
-            _ = output.send(Event::Init(tx)).await;
-            *state = State::Waiting(connection, rx);
-        }
-        State::Waiting(conn, rx) => {
-            while let Some(event) = rx.recv().await {
-                match event {
-                    Event::Access(args) => {
-                        if let Err(err) = output.send(Event::Access(args)).await {
-                            tracing::error!("Error sending access event: {:?}", err);
-                        };
-                    }
-                    Event::FileChooser(args) => {
-                        if let Err(err) = output.send(Event::FileChooser(args)).await {
-                            tracing::error!("Error sending access event: {:?}", err);
-                        };
-                    }
-                    Event::Screenshot(args) => {
-                        if let Err(err) = output.send(Event::Screenshot(args)).await {
-                            tracing::error!("Error sending screenshot event: {:?}", err);
-                        };
-                    }
-                    Event::Screencast(args) => {
-                        if let Err(err) = output.send(Event::Screencast(args)).await {
-                            tracing::error!("Error sending screencast event: {:?}", err);
-                        };
-                    }
-                    Event::CancelScreencast(handle) => {
-                        if let Err(err) = output.send(Event::CancelScreencast(handle)).await {
-                            tracing::error!("Error sending screencast cancel: {:?}", err);
-                        };
-                    }
-                    Event::RemoteDesktop(args) => {
-                        if let Err(err) = output.send(Event::RemoteDesktop(args)).await {
-                            tracing::error!("Error sending remote desktop event: {:?}", err);
-                        };
-                    }
-                    Event::CancelRemoteDesktop(handle) => {
-                        if let Err(err) = output.send(Event::CancelRemoteDesktop(handle)).await {
-                            tracing::error!("Error sending remote desktop cancel: {:?}", err);
-                        };
-                    }
-                    Event::Accent(a) => {
-                        let object_server = conn.object_server();
-                        let iface_ref = object_server.interface::<_, Settings>(DBUS_PATH).await?;
-                        let mut iface = iface_ref.get_mut().await;
-                        iface.accent = a.into_format();
-                        iface
-                            .setting_changed(
-                                iface_ref.signal_emitter(),
-                                APPEARANCE_NAMESPACE,
-                                ACCENT_COLOR_KEY,
-                                zbus::Array::from(
-                                    [iface.accent.red, iface.accent.green, iface.accent.blue]
-                                        .as_slice(),
-                                )
-                                .into(),
-                            )
-                            .await?;
-                    }
-                    Event::IsDark(is_dark) => {
-                        let object_server = conn.object_server();
-                        let iface_ref = object_server.interface::<_, Settings>(DBUS_PATH).await?;
-                        let mut iface = iface_ref.get_mut().await;
-                        iface.color_scheme = if is_dark {
-                            ColorScheme::PreferDark
-                        } else {
-                            ColorScheme::PreferLight
-                        };
-                        iface
-                            .setting_changed(
-                                iface_ref.signal_emitter(),
-                                APPEARANCE_NAMESPACE,
-                                COLOR_SCHEME_KEY,
-                                zbus::Variant::from(iface.color_scheme as u32),
-                            )
-                            .await?;
-                    }
-                    Event::HighContrast(is_high_contrast) => {
-                        let object_server = conn.object_server();
-                        let iface_ref = object_server.interface::<_, Settings>(DBUS_PATH).await?;
-                        let mut iface = iface_ref.get_mut().await;
-                        iface.contrast = if is_high_contrast {
-                            Contrast::High
-                        } else {
-                            Contrast::NoPreference
-                        };
-
-                        iface
-                            .setting_changed(
-                                iface_ref.signal_emitter(),
-                                APPEARANCE_NAMESPACE,
-                                CONTRAST_KEY,
-                                zbus::Variant::from(iface.contrast as u32),
-                            )
-                            .await?;
-                    }
-                    Event::Config(config) => {
-                        if let Err(err) = output.send(Event::Config(config)).await {
-                            tracing::error!("Error sending config update: {:?}", err)
-                        }
-                    }
-                    Event::Init(_) => {}
-                    Event::NameLost => {}
-                }
+    // Create the name lost stream before requesting the name.
+    let dbus = fdo::DBusProxy::new(&connection).await?;
+    let mut name_lost = dbus.receive_name_lost().await?;
+    tokio::spawn(async move {
+        while let Some(signal) = name_lost.next().await {
+            if signal.args().is_ok_and(|args| args.name == DBUS_NAME) {
+                let _ = tx.send(Event::Stop).await;
             }
+        }
+    });
+
+    connection.request_name(DBUS_NAME).await?;
+    Ok(connection)
+}
+
+/// Serves the portals until the process ends, announcing theme changes.
+pub(crate) async fn serve(
+    wayland_helper: wayland::WaylandHelper,
+    theme: cosmic_theme::Theme,
+    events: Sender<Event>,
+    mut changes: UnboundedReceiver<Appearance>,
+) {
+    let connection = match connect(&wayland_helper, Settings::new(&theme), &events).await {
+        Ok(connection) => connection,
+        Err(error) => {
+            tracing::error!("could not serve the portals: {error}");
+            let _ = events.send(Event::Stop).await;
+            return;
         }
     };
-    Ok(())
+    let mut current = Appearance::from(&theme);
+    while let Some(appearance) = changes.recv().await {
+        if let Err(error) = announce(&connection, current, appearance).await {
+            tracing::error!("could not announce the new theme: {error}");
+        }
+        current = appearance;
+    }
+    // Nothing will change any more, but the portals are still to be served.
+    std::future::pending::<()>().await;
 }
 
-async fn name_lost_task(
-    mut name_lost_stream: fdo::NameLostStream,
-    mut output: futures::channel::mpsc::Sender<Event>,
-) {
-    while let Some(name_lost) = name_lost_stream.next().await {
-        let Ok(args) = name_lost.args() else {
-            return;
-        };
-        if args.name == DBUS_NAME {
-            let _ = output.send(Event::NameLost).await;
-        }
+/// Updates the settings portal and signals what differs.
+async fn announce(connection: &Connection, old: Appearance, new: Appearance) -> zbus::Result<()> {
+    let iface = connection
+        .object_server()
+        .interface::<_, Settings>(DBUS_PATH)
+        .await?;
+    let emitter = iface.signal_emitter();
+    let mut settings = iface.get_mut().await;
+    if old.accent != new.accent {
+        settings.accent = new.accent.into_format();
+        let accent = [
+            settings.accent.red,
+            settings.accent.green,
+            settings.accent.blue,
+        ];
+        settings
+            .setting_changed(
+                emitter,
+                APPEARANCE_NAMESPACE,
+                ACCENT_COLOR_KEY,
+                zbus::Array::from(accent.as_slice()).into(),
+            )
+            .await?;
     }
+    if old.dark != new.dark {
+        settings.color_scheme = if new.dark {
+            ColorScheme::PreferDark
+        } else {
+            ColorScheme::PreferLight
+        };
+        settings
+            .setting_changed(
+                emitter,
+                APPEARANCE_NAMESPACE,
+                COLOR_SCHEME_KEY,
+                zbus::Variant::from(settings.color_scheme as u32),
+            )
+            .await?;
+    }
+    if old.high_contrast != new.high_contrast {
+        settings.contrast = if new.high_contrast {
+            Contrast::High
+        } else {
+            Contrast::NoPreference
+        };
+        settings
+            .setting_changed(
+                emitter,
+                APPEARANCE_NAMESPACE,
+                CONTRAST_KEY,
+                zbus::Variant::from(settings.contrast as u32),
+            )
+            .await?;
+    }
+    Ok(())
 }

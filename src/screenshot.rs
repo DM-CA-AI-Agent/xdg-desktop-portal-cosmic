@@ -1,60 +1,44 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! The screenshot portal: capturing, saving and the D-Bus interface. The
+//! selection surfaces are in `overlay`.
+
 #![allow(dead_code, unused_variables)]
 
-use cosmic::cosmic_config::CosmicConfigEntry;
-use cosmic::iced::clipboard::mime::AsMimeTypes;
-use cosmic::iced::keyboard::Key;
-use cosmic::iced::keyboard::key::Named;
-use cosmic::iced::platform_specific::shell::commands::layer_surface::destroy_layer_surface;
-use cosmic::iced::runtime::clipboard;
-use cosmic::iced::runtime::platform_specific::wayland::layer_surface::{
-    IcedOutput, SctkLayerSurfaceSettings,
-};
-use cosmic::iced::{Length, Limits, window};
-use cosmic::widget::space;
-use cosmic_client_toolkit::sctk::shell::wlr_layer::{Anchor, KeyboardInteractivity, Layer};
 use futures::stream::{FuturesUnordered, StreamExt};
+use gpui::RenderImage;
 use image::RgbaImage;
 use rustix::fd::AsFd;
-use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io;
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use tokio::sync::mpsc::Sender;
-
 use wayland_client::protocol::wl_output::WlOutput;
 
-use crate::app::{CosmicPortal, OutputState};
 use crate::config::screenshot::ImageSaveLocation;
 use crate::config::{self};
+pub(crate) use crate::overlay::{Choice, Overlays};
 use crate::wayland::{CaptureSource, ShmImage, WaylandHelper};
-use crate::widget::keyboard_wrapper::KeyboardWrapper;
-use crate::widget::rectangle_selection::DragState;
-use crate::{PortalResponse, fl, subscription};
+use crate::{PortalResponse, subscription};
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct ScreenshotImage {
     pub rgba: RgbaImage,
-    pub handle: cosmic::widget::image::Handle,
+    pub handle: Arc<RenderImage>,
 }
 
 impl ScreenshotImage {
     fn new<T: AsFd>(img: ShmImage<T>) -> anyhow::Result<Self> {
         let rgba = img.image_transformed()?;
-        let handle = cosmic::widget::image::Handle::from_rgba(
-            rgba.width(),
-            rgba.height(),
-            rgba.clone().into_vec(),
-        );
+        let handle = cosmic_gpui::rgba_image(rgba.width(), rgba.height(), rgba.as_raw())
+            .ok_or_else(|| anyhow::anyhow!("the captured image is empty"))?;
         Ok(Self { rgba, handle })
     }
 
     pub fn width(&self) -> u32 {
         self.rgba.width()
-    }
-
-    pub fn height(&self) -> u32 {
-        self.rgba.height()
     }
 }
 
@@ -72,27 +56,7 @@ pub struct ScreenshotOptions {
 #[derive(zbus::SerializeDict, zbus::Type)]
 #[zbus(signature = "a{sv}")]
 pub struct ScreenshotResult {
-    uri: String,
-}
-
-struct ScreenshotBytes {
-    bytes: Vec<u8>,
-}
-
-impl ScreenshotBytes {
-    fn new(bytes: Vec<u8>) -> Self {
-        Self { bytes }
-    }
-}
-
-impl AsMimeTypes for ScreenshotBytes {
-    fn available(&self) -> std::borrow::Cow<'static, [String]> {
-        Cow::Owned(vec!["image/png".to_string()])
-    }
-
-    fn as_bytes(&self, mime_type: &str) -> Option<std::borrow::Cow<'static, [u8]>> {
-        Some(Cow::Owned(self.bytes.clone()))
-    }
+    pub(crate) uri: String,
 }
 
 #[derive(zbus::SerializeDict, zbus::Type)]
@@ -102,7 +66,7 @@ struct PickColorResult {
 }
 
 /// Logical Size and Position of a rectangle
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Rect {
     pub left: i32,
     pub top: i32,
@@ -111,7 +75,7 @@ pub struct Rect {
 }
 
 impl Rect {
-    fn intersect(&self, other: Rect) -> Option<Rect> {
+    pub(crate) fn intersect(&self, other: Rect) -> Option<Rect> {
         let left = self.left.max(other.left);
         let top = self.top.max(other.top);
         let right = self.right.min(other.right);
@@ -318,7 +282,7 @@ impl Screenshot {
     }
 }
 
-fn combined_image(bounds: Rect, frames: Vec<(RgbaImage, Rect)>) -> RgbaImage {
+pub(crate) fn combined_image(bounds: Rect, frames: Vec<(RgbaImage, Rect)>) -> RgbaImage {
     // If we have only one image, crop without scaling
     if frames.len() == 1 {
         let (frame_image, rect) = &frames[0];
@@ -372,47 +336,6 @@ fn write_png<W: io::Write>(w: W, image: &RgbaImage) -> Result<(), png::EncodingE
     writer.write_image_data(image.as_raw())
 }
 
-#[derive(Debug, Clone)]
-pub enum Msg {
-    Capture,
-    CaptureWithLocation(ImageSaveLocation),
-    Cancel,
-    Choice(Choice),
-    OutputChanged(WlOutput),
-    WindowChosen(String, usize),
-    Location(usize),
-}
-
-#[derive(Debug, Clone)]
-pub enum Choice {
-    Output(String),
-    Rectangle(Rect, DragState),
-    Window(String, Option<usize>),
-}
-
-impl From<&Choice> for config::screenshot::Choice {
-    // Using a reference here to avoid requiring a temporary `Choice` that's only consumed
-    fn from(value: &Choice) -> Self {
-        match value {
-            Choice::Window(..) => config::screenshot::Choice::Window,
-            Choice::Rectangle(..) => config::screenshot::Choice::Rectangle,
-            Choice::Output(output) => config::screenshot::Choice::Output(Some(output.clone())),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Default)]
-pub enum Action {
-    #[default]
-    ReturnPath,
-    SaveToClipboard,
-    SaveToPictures,
-    SaveToDocuments,
-    ChooseFolder, // TODO use document portal to choose folder
-    Choice(Choice),
-}
-
-#[derive(Clone, Debug)]
 pub struct Args {
     pub handle: zbus::ObjectPath<'static>,
     pub app_id: String,
@@ -423,7 +346,6 @@ pub struct Args {
     pub tx: Sender<PortalResponse<ScreenshotResult>>,
     pub choice: Choice,
     pub location: ImageSaveLocation,
-    pub action: Action,
 }
 
 struct Output {
@@ -514,7 +436,7 @@ impl Screenshot {
                             bottom: r.bottom,
                         })
                         .unwrap_or_default();
-                    Choice::Rectangle(rect, DragState::default())
+                    Choice::Rectangle(rect)
                 }
                 config::screenshot::Choice::Window => Choice::Window(first_output.into(), None),
             };
@@ -524,11 +446,6 @@ impl Screenshot {
                     handle: handle.to_owned(),
                     app_id: app_id.to_string(),
                     parent_window: parent_window.to_string(),
-                    action: if options.choose_destination.unwrap_or_default() {
-                        Action::SaveToClipboard
-                    } else {
-                        Action::ReturnPath
-                    },
                     options,
                     output_images,
                     toplevel_images,
@@ -579,408 +496,5 @@ impl Screenshot {
     #[zbus(property, name = "version")]
     fn version(&self) -> u32 {
         2
-    }
-}
-
-pub(crate) fn view(portal: &CosmicPortal, id: window::Id) -> cosmic::Element<'_, Msg> {
-    let Some((i, output)) = portal.outputs.iter().enumerate().find(|(i, o)| o.id == id) else {
-        return space::horizontal().width(Length::Fixed(1.0)).into();
-    };
-    let Some(args) = portal.screenshot_args.as_ref() else {
-        return space::horizontal().width(Length::Fixed(1.0)).into();
-    };
-
-    let Some(img) = args.output_images.get(&output.name) else {
-        return space::horizontal().width(Length::Fixed(1.0)).into();
-    };
-    let theme = portal.core.system_theme().cosmic();
-    KeyboardWrapper::new(
-        crate::widget::screenshot::ScreenshotSelection::new(
-            args.choice.clone(),
-            img,
-            Msg::Capture,
-            Msg::Cancel,
-            output,
-            id,
-            Msg::OutputChanged,
-            Msg::Choice,
-            &args.toplevel_images,
-            Msg::WindowChosen,
-            &portal.location_options,
-            args.location as usize,
-            Msg::Location,
-            theme.spacing,
-            i as u128,
-        ),
-        |key, modifiers| {
-            if modifiers.control() {
-                match key {
-                    Key::Named(Named::Copy) => {
-                        return Some(Msg::CaptureWithLocation(ImageSaveLocation::Clipboard));
-                    }
-                    Key::Named(Named::Save) => {
-                        return Some(Msg::CaptureWithLocation(ImageSaveLocation::Pictures));
-                    }
-                    Key::Character(ref value) => {
-                        let value = value.as_str();
-                        if value.eq_ignore_ascii_case("c") {
-                            return Some(Msg::CaptureWithLocation(ImageSaveLocation::Clipboard));
-                        } else if value.eq_ignore_ascii_case("s") {
-                            return Some(Msg::CaptureWithLocation(ImageSaveLocation::Pictures));
-                        }
-                    }
-                    _ => {}
-                }
-            }
-
-            match key {
-                Key::Named(Named::Enter) => Some(Msg::Capture),
-                Key::Named(Named::Escape) => Some(Msg::Cancel),
-                _ => None,
-            }
-        },
-    )
-    .into()
-}
-
-pub fn update_msg(
-    portal: &mut CosmicPortal,
-    msg: Msg,
-) -> cosmic::Task<cosmic::Action<crate::app::Msg>> {
-    match msg {
-        Msg::Capture => {
-            let mut cmds: Vec<cosmic::Task<cosmic::Action<crate::app::Msg>>> = portal
-                .outputs
-                .iter()
-                .map(|o| destroy_layer_surface(o.id))
-                .collect();
-            let Some(args) = portal.screenshot_args.take() else {
-                tracing::error!("Failed to find screenshot Args for Capture message.");
-                return cosmic::Task::batch(cmds);
-            };
-            let outputs = portal.outputs.clone();
-            let Args {
-                tx,
-                choice,
-                output_images: mut images,
-                location,
-                ..
-            } = args;
-
-            let mut success = true;
-            let image_path = Screenshot::get_img_path(location);
-
-            match choice {
-                Choice::Output(name) => {
-                    if let Some(img) = images.remove(&name) {
-                        if let Ok(buffer) = Screenshot::save_rgba(&img.rgba, image_path.as_deref())
-                            .inspect_err(|err| {
-                                tracing::error!("Failed to capture screenshot: {:?}", err);
-                                success = false;
-                            })
-                        {
-                            cmds.push(clipboard::write_data(ScreenshotBytes::new(buffer)));
-                        }
-                    } else {
-                        tracing::error!("Failed to find output {}", name);
-                        success = false;
-                    }
-                }
-                Choice::Rectangle(r, s) => {
-                    if let Some(RectDimension { width, height }) = r.dimensions() {
-                        // Construct Rgba image with size of rect
-                        // then overlay the part of each image that intersects with the rect
-                        //let mut img = RgbaImage::new(width.get(), height.get());
-
-                        let frames = images
-                            .into_iter()
-                            .filter_map(|(name, raw_img)| {
-                                let output = outputs.iter().find(|o| o.name == name)?;
-                                let pos = output.logical_pos;
-                                let output_rect = Rect {
-                                    left: pos.0,
-                                    top: pos.1,
-                                    right: pos.0 + output.logical_size.0 as i32,
-                                    bottom: pos.1 + output.logical_size.1 as i32,
-                                };
-
-                                let intersect = r.intersect(output_rect)?;
-
-                                Some((raw_img.rgba, output_rect))
-                            })
-                            .collect::<Vec<_>>();
-                        let img = combined_image(r, frames);
-
-                        if let Ok(buffer) = Screenshot::save_rgba(&img, image_path.as_deref())
-                            .inspect_err(|err| {
-                                tracing::error!("Failed to capture screenshot: {:?}", err);
-                                success = false;
-                            })
-                        {
-                            cmds.push(clipboard::write_data(ScreenshotBytes::new(buffer)));
-                        }
-                    } else {
-                        success = false;
-                    }
-                }
-                Choice::Window(output, Some(window_i)) => {
-                    if let Some(img) = args
-                        .toplevel_images
-                        .get(&output)
-                        .and_then(|imgs| imgs.get(window_i))
-                    {
-                        if let Ok(buffer) = Screenshot::save_rgba(&img.rgba, image_path.as_deref())
-                            .inspect_err(|err| {
-                                tracing::error!("Failed to capture screenshot: {:?}", err);
-                                success = false;
-                            })
-                        {
-                            cmds.push(clipboard::write_data(ScreenshotBytes::new(buffer)));
-                        }
-                    } else {
-                        success = false;
-                    }
-                }
-                _ => {
-                    success = false;
-                }
-            }
-
-            let response = if success && let Some(image_path) = image_path {
-                PortalResponse::Success(ScreenshotResult {
-                    uri: format!("file:///{}", image_path.display()),
-                })
-            } else if success && image_path.is_none() {
-                PortalResponse::Success(ScreenshotResult {
-                    uri: "clipboard:///".to_string(),
-                })
-            } else {
-                PortalResponse::Other
-            };
-
-            tokio::spawn(async move {
-                if let Err(err) = tx.send(response).await {
-                    tracing::error!("Failed to send screenshot event");
-                }
-            });
-            cosmic::Task::batch(cmds)
-        }
-        Msg::CaptureWithLocation(location) => {
-            if let Some(args) = portal.screenshot_args.as_mut() {
-                args.location = location;
-            } else {
-                tracing::error!("Failed to find screenshot Args for CaptureWithLocation message.");
-                return cosmic::Task::none();
-            }
-            update_msg(portal, Msg::Capture)
-        }
-        Msg::Cancel => {
-            let cmds = portal.outputs.iter().map(|o| destroy_layer_surface(o.id));
-            let Some(args) = portal.screenshot_args.take() else {
-                tracing::error!("Failed to find screenshot Args for Cancel message.");
-                return cosmic::Task::batch(cmds);
-            };
-            let Args { tx, .. } = args;
-            tokio::spawn(async move {
-                if let Err(err) = tx.send(PortalResponse::Cancelled).await {
-                    tracing::error!("Failed to send screenshot event");
-                }
-            });
-
-            cosmic::Task::batch(cmds)
-        }
-        Msg::Choice(c) => {
-            let choice = (&c).into();
-            // Only save config when drag is finished to avoid disk writes on every mouse motion
-            let should_save_config =
-                !matches!(&c, Choice::Rectangle(_, s) if *s != DragState::None);
-            let last_rect = if let Choice::Rectangle(r, _) = &c {
-                portal.prev_rectangle = Some(*r);
-                Some(config::screenshot::Rect {
-                    left: r.left,
-                    top: r.top,
-                    right: r.right,
-                    bottom: r.bottom,
-                })
-            } else {
-                portal.config.screenshot.last_rectangle
-            };
-
-            if let Some(args) = portal.screenshot_args.as_mut() {
-                args.choice = c;
-            } else {
-                tracing::error!("Failed to find screenshot Args for Choice message.");
-            }
-            if should_save_config {
-                cosmic::task::message(crate::app::Msg::ConfigSetScreenshot(
-                    config::screenshot::Screenshot {
-                        choice,
-                        last_rectangle: last_rect,
-                        ..portal.config.screenshot
-                    },
-                ))
-            } else {
-                cosmic::Task::none()
-            }
-        }
-        Msg::OutputChanged(wl_output) => {
-            if let (Some(args), Some(o)) = (
-                portal.screenshot_args.as_mut(),
-                portal
-                    .outputs
-                    .iter()
-                    .find(|o| o.output == wl_output)
-                    .map(|o| o.name.clone()),
-            ) {
-                args.choice = Choice::Output(o);
-            } else {
-                tracing::error!(
-                    "Failed to find output for OutputChange message: {:?}",
-                    wl_output
-                );
-            }
-            portal.active_output = Some(wl_output);
-            cosmic::Task::none()
-        }
-        Msg::WindowChosen(name, i) => {
-            if let Some(args) = portal.screenshot_args.as_mut() {
-                args.choice = Choice::Window(name, Some(i));
-            } else {
-                tracing::error!("Failed to find screenshot Args for WindowChosen message.");
-            }
-            update_msg(portal, Msg::Capture)
-        }
-        Msg::Location(loc) => {
-            if let Some(args) = portal.screenshot_args.as_mut() {
-                let loc = match loc {
-                    loc if loc == ImageSaveLocation::Clipboard as usize => {
-                        ImageSaveLocation::Clipboard
-                    }
-                    loc if loc == ImageSaveLocation::Pictures as usize => {
-                        ImageSaveLocation::Pictures
-                    }
-                    loc if loc == ImageSaveLocation::Documents as usize => {
-                        ImageSaveLocation::Documents
-                    }
-                    _ => args.location,
-                };
-                args.location = loc;
-                cosmic::task::message(crate::app::Msg::ConfigSetScreenshot(
-                    config::screenshot::Screenshot {
-                        save_location: loc,
-                        choice: (&mut portal.config.screenshot.choice).into(),
-                        last_rectangle: portal.config.screenshot.last_rectangle,
-                    },
-                ))
-            } else {
-                tracing::error!("Failed to find screenshot Args for Location message.");
-                cosmic::Task::none()
-            }
-        }
-    }
-}
-
-pub fn update_args(
-    portal: &mut CosmicPortal,
-    args: Args,
-) -> cosmic::Task<cosmic::Action<crate::app::Msg>> {
-    let Args {
-        handle,
-        app_id,
-        parent_window,
-        options,
-        output_images: images,
-        tx,
-        choice,
-        action,
-        location,
-        toplevel_images,
-    } = &args;
-
-    if portal.outputs.len() != images.len() {
-        tracing::error!(
-            "Screenshot output count mismatch: {} != {}",
-            portal.outputs.len(),
-            images.len()
-        );
-        tracing::warn!("Screenshot outputs: {:?}", portal.outputs);
-        tracing::warn!("Screenshot images: {:?}", images.keys().collect::<Vec<_>>());
-        return cosmic::Task::none();
-    }
-
-    // update output bg sources
-    if let Ok(c) = cosmic::cosmic_config::Config::new_state(
-        cosmic_bg_config::NAME,
-        cosmic_bg_config::state::State::version(),
-    ) {
-        let bg_state = match cosmic_bg_config::state::State::get_entry(&c) {
-            Ok(state) => state,
-            Err((err, s)) => {
-                tracing::error!("Failed to get bg config state: {:?}", err);
-                s
-            }
-        };
-        for o in &mut portal.outputs {
-            let source = bg_state.wallpapers.iter().find(|s| s.0 == o.name);
-            o.bg_source = Some(source.cloned().map(|s| s.1).unwrap_or_else(|| {
-                cosmic_bg_config::Source::Path(
-                    "/usr/share/backgrounds/cosmic/orion_nebula_nasa_heic0601a.jpg".into(),
-                )
-            }));
-        }
-    } else {
-        tracing::error!("Failed to get bg config state");
-        for o in &mut portal.outputs {
-            o.bg_source = Some(cosmic_bg_config::Source::Path(
-                "/usr/share/backgrounds/cosmic/orion_nebula_nasa_heic0601a.jpg".into(),
-            ));
-        }
-    }
-    portal.location_options = vec![
-        fl!("save-to", "clipboard"),
-        fl!("save-to", "pictures"),
-        fl!("save-to", "documents"),
-    ];
-
-    if portal.screenshot_args.replace(args).is_none() {
-        // iterate over outputs and create a layer surface for each
-        let cmds: Vec<_> = portal
-            .outputs
-            .iter()
-            .map(
-                |OutputState {
-                     output, id, name, ..
-                 }| {
-                    let id = *id;
-                    let output = output.clone();
-                    let name = name.clone();
-                    cosmic::surface::surface_task::<crate::app::Msg>(
-                cosmic::surface::action::simple_layer_shell::<crate::app::Msg>(
-                    Default::default,
-                        move || {
-                            SctkLayerSurfaceSettings {
-                                    id,
-                                    layer: Layer::Overlay,
-                                    keyboard_interactivity: KeyboardInteractivity::Exclusive,
-                                    input_zone: None,
-                                    anchor: Anchor::all(),
-                                    output: IcedOutput::Output(output.clone()),
-                                    namespace: "screenshot".to_string(),
-                                    size: Some((None, None)),
-                                    exclusive_zone: -1,
-                                    size_limits: Limits::NONE.min_height(1.0).min_width(1.0),
-                                    ..Default::default()
-                                }
-                            },
-                        None::<fn() -> cosmic::Element<'static, cosmic::Action<crate::app::Msg>>>,
-                        ),
-                    )
-                },
-            )
-            .collect();
-        cosmic::Task::batch(cmds)
-    } else {
-        tracing::info!("Existing screenshot args updated");
-        cosmic::Task::none()
     }
 }

@@ -1,35 +1,32 @@
-use crate::app::CosmicPortal;
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! The remote desktop consent dialog.
+
+use ashpd::desktop::screencast::SourceType;
+use ashpd::enumflags2::BitFlags;
+use cosmic_gpui::{Button, ButtonKind, CosmicTheme, lookup_icon, rgba};
+use fde::get_languages_from_env;
+use freedesktop_desktop_entry as fde;
+use gpui::layer_shell::{KeyboardInteractivity, Layer};
+use gpui::prelude::*;
+use gpui::{
+    AnyElement, App, Context, Entity, FocusHandle, IntoElement, Render, Window, WindowHandle, div,
+    px,
+};
+use std::path::PathBuf;
+use tokio::sync::mpsc;
+
+use crate::dialog::{self, Card, Key, Reply};
 use crate::fl;
 use crate::remote_desktop::{
     DEVICE_KEYBOARD, DEVICE_POINTER, DEVICE_TOUCHSCREEN, PERSIST_NONE, PERSIST_UNTIL_REVOKED,
     PERSIST_WHILE_RUNNING,
 };
-use crate::screencast_dialog::{self, CaptureSources};
-use crate::wayland::WaylandHelper;
-use crate::widget::keyboard_wrapper::KeyboardWrapper;
-use ashpd::desktop::screencast::SourceType;
-use ashpd::enumflags2::BitFlags;
-use cosmic::desktop::fde;
-use cosmic::iced::keyboard::Key;
-use cosmic::iced::keyboard::key::Named;
-use cosmic::iced::platform_specific::shell::commands::layer_surface::{
-    KeyboardInteractivity, Layer, destroy_layer_surface, get_layer_surface,
+use crate::screencast_dialog::{
+    CaptureSources, Picker, Sources, Tab, gather_capture_sources, get_desktop_entry,
+    load_desktop_entries,
 };
-use cosmic::iced::runtime::platform_specific::wayland::layer_surface::SctkLayerSurfaceSettings;
-use cosmic::iced::{self, window};
-use cosmic::widget::{self, autosize};
-use cosmic_client_toolkit::sctk::output::OutputInfo;
-use cosmic_client_toolkit::toplevel_info::ToplevelInfo;
-use fde::unicase::Ascii;
-use fde::{DesktopEntry, get_languages_from_env};
-use std::sync::LazyLock;
-use tokio::sync::mpsc;
-use wayland_client::protocol::wl_output::WlOutput;
-use wayland_protocols::ext::foreign_toplevel_list::v1::client::ext_foreign_toplevel_handle_v1::ExtForeignToplevelHandleV1;
-
-pub static REMOTE_DESKTOP_ID: LazyLock<window::Id> = LazyLock::new(window::Id::unique);
-pub static REMOTE_DESKTOP_WIDGET_ID: LazyLock<widget::Id> =
-    LazyLock::new(|| widget::Id::new("remote-desktop".to_string()));
+use crate::wayland::WaylandHelper;
 
 #[derive(Clone, Debug)]
 pub struct RemoteDesktopResponse {
@@ -64,12 +61,12 @@ pub async fn show_remote_desktop_prompt(
     let desktop_entries = load_desktop_entries(&locales).await;
     let entry = get_desktop_entry(&desktop_entries, &app_id);
     let app_name = entry.and_then(|x| Some(x.name(&locales)?.into_owned()));
-    let app_icon = entry.and_then(|x| Some(x.icon()?.to_string()));
+    let app_icon = entry.and_then(|x| lookup_icon(x.icon()?));
 
-    let (outputs, toplevels) = if screen_cast_enabled {
-        screencast_dialog::gather_capture_sources(wayland_helper, &desktop_entries).await
+    let sources = if screen_cast_enabled {
+        gather_capture_sources(wayland_helper, &desktop_entries).await
     } else {
-        (Vec::new(), Vec::new())
+        Sources::default()
     };
 
     let (tx, mut rx) = mpsc::channel(1);
@@ -82,43 +79,14 @@ pub async fn show_remote_desktop_prompt(
         screen_cast_enabled,
         multiple,
         source_types,
-        outputs,
-        toplevels,
-        capture_sources: Default::default(),
+        sources,
         tx,
     };
     subscription_tx
         .send(crate::subscription::Event::RemoteDesktop(args))
         .await
-        .unwrap();
-    rx.recv().await.unwrap()
-}
-
-async fn load_desktop_entries(locales: &[String]) -> Vec<DesktopEntry> {
-    let mut entries = Vec::new();
-    for p in fde::Iter::new(fde::default_paths()) {
-        if let Ok(data) = tokio::fs::read_to_string(&p).await
-            && let Ok(entry) = DesktopEntry::from_str(&p, &data, Some(locales))
-        {
-            entries.push(entry.to_owned());
-        }
-    }
-    entries
-}
-
-fn get_desktop_entry<'a>(entries: &'a [DesktopEntry], id: &str) -> Option<&'a DesktopEntry> {
-    fde::find_app_by_id(entries, Ascii::new(id))
-}
-
-fn create_dialog() -> cosmic::Task<crate::app::Msg> {
-    get_layer_surface(SctkLayerSurfaceSettings {
-        id: *REMOTE_DESKTOP_ID,
-        keyboard_interactivity: KeyboardInteractivity::Exclusive,
-        namespace: "remote-desktop".into(),
-        layer: Layer::Overlay,
-        size: None,
-        ..Default::default()
-    })
+        .ok()?;
+    rx.recv().await.flatten()
 }
 
 fn device_type_icon_label(device_type: u32) -> Option<(&'static str, String)> {
@@ -189,15 +157,11 @@ fn allow_label(persist_mode: u32) -> String {
     }
 }
 
-/// Prompt above the source picker, naming the sources it actually offers and
-/// saying up front when more than one may be picked.
-fn select_sources_label(
-    tab_model: &widget::segmented_button::Model<widget::segmented_button::SingleSelect>,
-    app_name: &str,
-    multiple: bool,
-) -> String {
-    let outputs = screencast_dialog::has_tab(tab_model, screencast_dialog::Tab::Outputs);
-    let windows = screencast_dialog::has_tab(tab_model, screencast_dialog::Tab::Windows);
+/// Prompt above the source picker, naming the sources it offers and saying up
+/// front when more than one may be picked.
+fn select_sources_label(tabs: &[Tab], app_name: &str, multiple: bool) -> String {
+    let outputs = tabs.contains(&Tab::Outputs);
+    let windows = tabs.contains(&Tab::Windows);
     match (outputs, windows, multiple) {
         (true, true, false) => fl!(
             "remote-desktop",
@@ -216,236 +180,182 @@ fn select_sources_label(
     }
 }
 
-#[derive(Debug, Clone)]
-pub struct Args {
-    session_handle: zbus::ObjectPath<'static>,
+pub(crate) struct Args {
+    pub session_handle: zbus::ObjectPath<'static>,
     app_name: Option<String>,
-    app_icon: Option<String>,
+    app_icon: Option<PathBuf>,
     device_types: u32,
     persist_mode: u32,
     screen_cast_enabled: bool,
     multiple: bool,
     source_types: BitFlags<SourceType>,
-    outputs: Vec<(WlOutput, OutputInfo, Option<widget::image::Handle>)>,
-    toplevels: Vec<(ToplevelInfo, Option<String>)>,
-    capture_sources: CaptureSources,
-    // Should be oneshot, but need `Clone` bound
+    sources: Sources,
     tx: mpsc::Sender<Option<RemoteDesktopResponse>>,
 }
 
-impl Args {
-    fn send_response(self, response: Option<RemoteDesktopResponse>) {
-        tokio::spawn(async move {
-            if let Err(err) = self.tx.send(response).await {
-                tracing::error!("Failed to send remote desktop event: {}", err);
-            }
+pub(crate) struct RemoteDesktopDialog {
+    app_name: Option<String>,
+    app_icon: Option<PathBuf>,
+    device_types: u32,
+    persist_mode: u32,
+    multiple: bool,
+    /// Set if the client also wants to see the screen.
+    picker: Option<Entity<Picker>>,
+    reply: Reply<Option<RemoteDesktopResponse>>,
+    focus: FocusHandle,
+}
+
+impl RemoteDesktopDialog {
+    fn new(args: Args, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let focus = cx.focus_handle();
+        window.focus(&focus, cx);
+        let picker = args.screen_cast_enabled.then(|| {
+            let picker = cx.new(|_| Picker::new(args.sources, args.source_types, args.multiple));
+            cx.observe(&picker, |_, _, cx| cx.notify()).detach();
+            picker
         });
+        Self {
+            app_name: args.app_name,
+            app_icon: args.app_icon,
+            device_types: args.device_types,
+            persist_mode: args.persist_mode,
+            multiple: args.multiple,
+            picker,
+            reply: Reply::new(args.tx, || None),
+            focus,
+        }
     }
-}
 
-#[derive(Clone, Debug)]
-pub enum Msg {
-    ActivateTab(widget::segmented_button::Entity),
-    SelectOutput(WlOutput),
-    SelectToplevel(ExtForeignToplevelHandleV1),
-    Allow,
-    AllowOnce,
-    Cancel,
-}
+    /// The sources to hand over, or `None` while it may not be allowed yet. A
+    /// client using ScreenCast needs a source, or it gets a session with no streams.
+    fn allowable(&self, cx: &App) -> Option<CaptureSources> {
+        match &self.picker {
+            None => Some(CaptureSources::default()),
+            Some(picker) => Some(picker.read(cx).selected.clone()).filter(|s| !s.is_empty()),
+        }
+    }
 
-/// A client using ScreenCast needs at least one source selected before it can be
-/// allowed. Otherwise it gets a session with no streams.
-fn can_allow(args: &Args) -> bool {
-    !args.screen_cast_enabled || !args.capture_sources.is_empty()
-}
-
-/// Grant the request and dismiss the dialog, persisting the consent unless the
-/// user picked "allow once".
-fn allow(portal: &mut CosmicPortal, once: bool) -> cosmic::Task<crate::app::Msg> {
-    // Enter reaches this without going through the disabled button.
-    if let Some(args) = portal.remote_desktop_args.take_if(|args| can_allow(args)) {
-        let persist_mode = if once {
-            PERSIST_NONE
-        } else {
-            args.persist_mode
+    /// Grants the request, persisting the consent unless it is only `once`.
+    fn allow(&mut self, once: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(capture_sources) = self.allowable(cx) else {
+            return;
         };
-        let capture_sources = args.capture_sources.clone();
-        args.send_response(Some(RemoteDesktopResponse {
-            persist_mode,
+        self.reply.send(Some(RemoteDesktopResponse {
+            persist_mode: if once {
+                PERSIST_NONE
+            } else {
+                self.persist_mode
+            },
             capture_sources,
         }));
-        return destroy_layer_surface(*REMOTE_DESKTOP_ID);
+        window.remove_window();
     }
-    cosmic::Task::none()
-}
 
-pub fn update_msg(portal: &mut CosmicPortal, msg: Msg) -> cosmic::Task<crate::app::Msg> {
-    match msg {
-        Msg::ActivateTab(tab) => {
-            portal.screencast_tab_model.activate(tab);
-            cosmic::Task::none()
-        }
-        Msg::SelectOutput(output) => {
-            if let Some(args) = portal.remote_desktop_args.as_mut() {
-                args.capture_sources.toggle_output(output, args.multiple);
-            }
-            cosmic::Task::none()
-        }
-        Msg::SelectToplevel(toplevel) => {
-            if let Some(args) = portal.remote_desktop_args.as_mut() {
-                args.capture_sources
-                    .toggle_toplevel(toplevel, args.multiple);
-            }
-            cosmic::Task::none()
-        }
-        Msg::Allow => allow(portal, false),
-        Msg::AllowOnce => allow(portal, true),
-        Msg::Cancel => {
-            if let Some(args) = portal.remote_desktop_args.take() {
-                args.send_response(None);
-                return destroy_layer_surface(*REMOTE_DESKTOP_ID);
-            }
-            cosmic::Task::none()
-        }
+    fn cancel(&mut self, window: &mut Window) {
+        self.reply.send(None);
+        window.remove_window();
     }
 }
 
-pub fn update_args(portal: &mut CosmicPortal, args: Args) -> cosmic::Task<crate::app::Msg> {
-    // If the dialog is already open, cancel the previous request, but re-use the surface.
-    let command = if let Some(args) = portal.remote_desktop_args.take() {
-        args.send_response(None);
-        cosmic::Task::none()
-    } else {
-        create_dialog()
-    };
-
-    portal.screencast_tab_model.clear();
-    if args.screen_cast_enabled {
-        screencast_dialog::update_tab_model(
-            &mut portal.screencast_tab_model,
-            args.source_types,
-            &args.toplevels,
-        );
-    }
-
-    portal.remote_desktop_args = Some(args);
-    command
+pub(crate) fn open(
+    args: Args,
+    cx: &mut App,
+    opened: impl FnOnce(WindowHandle<RemoteDesktopDialog>, &mut App) + 'static,
+) {
+    dialog::open(
+        "remote-desktop",
+        Layer::Overlay,
+        KeyboardInteractivity::Exclusive,
+        cx,
+        |window, cx| RemoteDesktopDialog::new(args, window, cx),
+        opened,
+    );
 }
 
-pub fn cancel(
-    portal: &mut CosmicPortal,
-    session_handle: zbus::ObjectPath<'static>,
-) -> cosmic::Task<crate::app::Msg> {
-    if portal
-        .remote_desktop_args
-        .as_ref()
-        .is_some_and(|args| args.session_handle == session_handle)
-    {
-        let args = portal.remote_desktop_args.take().unwrap();
-        args.send_response(None);
-        destroy_layer_surface(*REMOTE_DESKTOP_ID)
-    } else {
-        cosmic::Task::none()
-    }
-}
+impl Render for RemoteDesktopDialog {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = CosmicTheme::get(cx);
+        let color = rgba(theme.background(false).on);
+        let divider = rgba(theme.background(false).divider);
+        let unknown = fl!("unknown-application");
+        let app_name = self.app_name.as_deref().unwrap_or(&unknown);
 
-pub(crate) fn view(portal: &CosmicPortal) -> cosmic::Element<'_, Msg> {
-    let spacing = portal.core.system_theme().cosmic().spacing;
-    let Some(args) = portal.remote_desktop_args.as_ref() else {
-        return widget::space::horizontal()
-            .width(iced::Length::Fixed(1.0))
-            .into();
-    };
+        let devices = [DEVICE_KEYBOARD, DEVICE_POINTER, DEVICE_TOUCHSCREEN]
+            .into_iter()
+            .filter(|device| self.device_types & device != 0)
+            .filter_map(device_type_icon_label)
+            .map(|(icon, label)| {
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(4.0))
+                    .children(lookup_icon(icon).map(|p| cosmic_gpui::icon(p, px(32.0), color)))
+                    .child(label)
+            });
+        let devices = div()
+            .flex()
+            .gap(px(24.0))
+            .children(devices)
+            .into_any_element();
+        let mut controls: Vec<AnyElement> = vec![devices];
 
-    let unknown = fl!("unknown-application");
-    let app_name = args.app_name.as_deref().unwrap_or(&unknown);
-
-    let mut devices = Vec::new();
-    for device_type in [DEVICE_KEYBOARD, DEVICE_POINTER, DEVICE_TOUCHSCREEN] {
-        if args.device_types & device_type == 0 {
-            continue;
+        let allowed = self.allowable(cx).is_some();
+        let mut icon = None;
+        if let Some(picker) = &self.picker {
+            let label = select_sources_label(&picker.read(cx).tabs, app_name, self.multiple);
+            controls.push(div().h(px(1.0)).w_full().bg(divider).into_any_element());
+            controls.push(cosmic_gpui::body(label).into_any_element());
+            controls.push(picker.clone().into_any_element());
+        } else {
+            icon = self
+                .app_icon
+                .clone()
+                .or_else(|| lookup_icon("image-missing"))
+                .map(|path| cosmic_gpui::icon(path, px(64.0), color));
         }
-        if let Some((icon_name, label)) = device_type_icon_label(device_type) {
-            devices.push(
-                widget::column::with_children(vec![
-                    widget::icon::from_name(icon_name).size(32).into(),
-                    widget::text(label).into(),
-                ])
-                .spacing(spacing.space_xxs as f32)
-                .align_x(iced::Alignment::Center)
+
+        let tertiary = (self.persist_mode != PERSIST_NONE).then(|| {
+            Button::new("once", fl!("allow-once"))
+                .kind(ButtonKind::Text)
+                .disabled(!allowed)
+                .on_click(cx.listener(|this, _, window, cx| this.allow(true, window, cx)))
+                .into_any_element()
+        });
+        let buttons = vec![
+            Button::new("deny", fl!("deny"))
+                .on_click(cx.listener(|this, _, window, _| this.cancel(window)))
+                .into_any_element(),
+            Button::new("allow", allow_label(self.persist_mode))
+                .kind(ButtonKind::Suggested)
+                .disabled(!allowed)
+                .on_click(cx.listener(|this, _, window, cx| this.allow(false, window, cx)))
+                .into_any_element(),
+        ];
+        let card = dialog::card(
+            Card {
+                title: fl!("remote-desktop").into(),
+                body: fl!(
+                    "remote-desktop",
+                    "description",
+                    app_name = app_name,
+                    devices = device_list(self.device_types)
+                )
                 .into(),
-            );
-        }
-    }
-    let devices = widget::row::with_children(devices).spacing(spacing.space_l as f32);
-
-    let deny_button = widget::button::standard(fl!("deny")).on_press(Msg::Cancel);
-    let mut allow_button = widget::button::standard(allow_label(args.persist_mode))
-        .class(cosmic::style::Button::Suggested);
-    if can_allow(args) {
-        allow_button = allow_button.on_press(Msg::Allow);
-    }
-
-    let mut dialog = widget::dialog()
-        .title(fl!("remote-desktop"))
-        .body(fl!(
-            "remote-desktop",
-            "description",
-            app_name = app_name,
-            devices = device_list(args.device_types)
-        ))
-        .control(devices)
-        .secondary_action(deny_button)
-        .primary_action(allow_button);
-
-    if args.persist_mode != PERSIST_NONE {
-        let mut allow_once_button = widget::button::text(fl!("allow-once"));
-        if can_allow(args) {
-            allow_once_button = allow_once_button.on_press(Msg::AllowOnce);
-        }
-        dialog = dialog.tertiary_action(allow_once_button);
-    }
-
-    if args.screen_cast_enabled {
-        let sources = screencast_dialog::sources_view(
-            &portal.screencast_tab_model,
-            &args.outputs,
-            &args.toplevels,
-            &args.capture_sources,
-            Msg::ActivateTab,
-            Msg::SelectOutput,
-            Msg::SelectToplevel,
+                icon,
+                controls,
+                tertiary,
+                buttons,
+            },
+            cx,
         );
-
-        dialog = dialog.control(
-            widget::column::with_children(vec![
-                widget::divider::horizontal::default().into(),
-                widget::text::body(select_sources_label(
-                    &portal.screencast_tab_model,
-                    app_name,
-                    args.multiple,
-                ))
-                .into(),
-                sources,
-            ])
-            .spacing(spacing.space_s as f32),
-        );
-    } else {
-        dialog = dialog.icon(
-            widget::icon::from_name(args.app_icon.as_deref().unwrap_or("image-missing")).size(64),
-        );
+        card.track_focus(&self.focus)
+            .on_key_down(cx.listener(|this, event, window, cx| {
+                match dialog::key(event, &this.focus, window, cx) {
+                    Some(Key::Accept) => this.allow(false, window, cx),
+                    Some(Key::Cancel) => this.cancel(window),
+                    None => {}
+                }
+            }))
     }
-
-    let content = KeyboardWrapper::new(dialog, |key, _| match key {
-        Key::Named(Named::Enter) => Some(Msg::Allow),
-        Key::Named(Named::Escape) => Some(Msg::Cancel),
-        _ => None,
-    });
-
-    autosize::autosize(content, REMOTE_DESKTOP_WIDGET_ID.clone())
-        .min_width(1.)
-        .min_height(1.)
-        .max_width(572.)
-        .max_height(884.)
-        .into()
 }

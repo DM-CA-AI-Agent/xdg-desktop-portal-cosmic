@@ -10,6 +10,7 @@ Build-Depends:
   libclang-dev,
   libglib2.0-dev,
   libegl-dev,
+  libfontconfig-dev,
   libgbm-dev,
   libpipewire-0.3-dev,
   libwayland-dev,

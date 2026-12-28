@@ -1,4 +1,6 @@
-use cosmic::cosmic_theme::palette::Srgba;
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+use cosmic_theme::palette::Srgba;
 use futures::future::{AbortHandle, abortable};
 use std::collections::HashMap;
 use std::future::Future;
@@ -12,9 +14,11 @@ pub use cosmic_portal_config as config;
 mod access;
 mod app;
 mod buffer;
+mod dialog;
 mod documents;
 mod file_chooser;
 mod localize;
+mod overlay;
 mod remote_desktop;
 mod remote_desktop_dialog;
 mod remote_desktop_ei;
@@ -24,7 +28,6 @@ mod screencast_thread;
 mod screenshot;
 mod subscription;
 mod wayland;
-mod widget;
 
 static DBUS_NAME: &str = "org.freedesktop.impl.portal.desktop.cosmic";
 static DBUS_PATH: &str = "/org/freedesktop/portal/desktop";
@@ -220,9 +223,7 @@ struct Settings {
 }
 
 impl Settings {
-    pub fn new() -> Self {
-        let theme = cosmic::theme::system_preference();
-        let cosmic = theme.cosmic();
+    pub fn new(cosmic: &cosmic_theme::Theme) -> Self {
         Self {
             contrast: if cosmic.is_high_contrast {
                 Contrast::High
@@ -338,12 +339,11 @@ impl Settings {
     }
 }
 
-fn main() -> cosmic::iced::Result {
+fn main() {
     let trace = tracing_subscriber::registry();
     let env_filter = EnvFilter::builder()
         .with_default_directive(LevelFilter::WARN.into())
         .from_env_lossy();
-    #[cfg(feature = "systemd")]
     if let Ok(journald) = tracing_journald::layer() {
         trace
             .with(journald)
@@ -359,16 +359,12 @@ fn main() -> cosmic::iced::Result {
             .unwrap();
         tracing::warn!("failed to connect to journald");
     }
-    #[cfg(not(feature = "systemd"))]
-    trace
-        .with(fmt::layer())
-        .with(env_filter)
-        .try_init()
-        .unwrap();
-
     log_panics::init();
 
     localize::localize();
 
-    app::run()
+    if let Err(error) = app::run() {
+        tracing::error!("{error:#}");
+        std::process::exit(1);
+    }
 }
