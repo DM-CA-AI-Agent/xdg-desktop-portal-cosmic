@@ -19,6 +19,12 @@ cargo-target-dir := env('CARGO_TARGET_DIR', 'target')
 bin-src := cargo-target-dir / 'release' / name
 bin-dst := absolute_path(clean(rootdir / libexecdir)) / name
 
+# Which front end is built and installed: 'gpui' for the one in gpui/, which needs
+# the cosmic-epoch-gpui checkout around it, or 'iced' for the libcosmic one.
+ui := env('COSMIC_UI', 'iced')
+gpui-target := absolute_path(env('CARGO_TARGET_DIR', 'target')) / 'gpui'
+install-src := if ui == 'gpui' { gpui-target / 'release' / 'xdg-desktop-portal-cosmic' } else { cargo-target-dir / 'release' / name }
+
 default *args: (cargo::build-release args)
 
 # Compiles with debug profile
@@ -26,6 +32,7 @@ build-debug *args: (cargo::build-debug args)
 
 # Compiles with release profile
 build-release *args: (cargo::build-release args)
+    {{ if ui == 'gpui' { 'cd gpui && cargo build --release --locked --target-dir "' + gpui-target + '"' } else { '' } }}
 
 # Compiles release profile with vendored dependencies
 build-vendored *args: cargo::vendor-extract (cargo::build-vendored args)
@@ -50,7 +57,7 @@ vendor-extract: cargo::vendor-extract
 
 # Installs files
 install:
-    install -Dm0755 {{ bin-src }} {{ bin-dst }}
+    install -Dm0755 {{install-src}} {{bin-dst}}
     sed 's|@libexecdir@|{{ libexecdir }}|' data/dbus-1/{{ appid }}.service.in \
         | install -Dm0644 /dev/stdin {{ data-dir }}/dbus-1/services/{{ appid }}.service
     sed 's|@libexecdir@|{{ libexecdir }}|' data/{{ appid }}.service.in \
