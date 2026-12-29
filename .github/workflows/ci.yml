@@ -31,7 +31,7 @@ jobs:
       - name: Checkout sources
         uses: actions/checkout@v6
       - name: System dependencies
-        run: sudo apt-get update; sudo apt-get install -y libclang-dev libglib2.0-dev libegl-dev libgbm-dev libpipewire-0.3-dev libwayland-dev libxkbcommon-dev pkg-config
+        run: sudo apt-get update; sudo apt-get install -y libclang-dev libglib2.0-dev libegl-dev libgbm-dev libpipewire-0.3-dev libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev pkg-config
       - name: Rust toolchain
         uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
@@ -48,7 +48,7 @@ jobs:
       - name: Checkout sources
         uses: actions/checkout@v6
       - name: System dependencies
-        run: sudo apt-get update; sudo apt-get install -y libclang-dev libglib2.0-dev libegl-dev libgbm-dev libpipewire-0.3-dev libwayland-dev libxkbcommon-dev libgstreamer1.0-dev pkg-config
+        run: sudo apt-get update; sudo apt-get install -y libclang-dev libglib2.0-dev libegl-dev libgbm-dev libpipewire-0.3-dev libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libgstreamer1.0-dev pkg-config
       - name: Rust toolchain
         uses: actions-rust-lang/setup-rust-toolchain@v1
         with:

@@ -15,6 +15,7 @@ Build-Depends:
   libpipewire-0.3-dev,
   libwayland-dev,
   libxkbcommon-dev,
+  libxkbcommon-x11-dev,
   pkg-config,
 Standards-Version: 4.3.0
 Homepage: https://github.com/pop-os/xdg-desktop-portal-cosmic
