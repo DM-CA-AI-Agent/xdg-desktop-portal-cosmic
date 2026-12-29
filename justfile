@@ -50,7 +50,7 @@ vendor-extract: cargo::vendor-extract
 
 # Installs files
 install:
-    install -Dm0755 {{ bin-src }} {{ bin-dst }}
+    install -Dm0755 {{bin-src}} {{bin-dst}}
     sed 's|@libexecdir@|{{ libexecdir }}|' data/dbus-1/{{ appid }}.service.in \
         | install -Dm0644 /dev/stdin {{ data-dir }}/dbus-1/services/{{ appid }}.service
     sed 's|@libexecdir@|{{ libexecdir }}|' data/{{ appid }}.service.in \

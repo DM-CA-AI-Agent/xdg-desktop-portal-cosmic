@@ -1,349 +1,176 @@
-use crate::{
-    access, config, file_chooser, remote_desktop_dialog, screencast_dialog, screenshot,
-    subscription,
-};
-use cosmic::iced::core::event::wayland::OutputEvent;
-use cosmic::iced::{Event, Subscription, event, window};
-use cosmic::{Task, app, cosmic_config, widget};
-use std::collections::HashMap;
-use wayland_client::protocol::wl_output::WlOutput;
-use wayland_client::{Connection, Proxy};
+// SPDX-License-Identifier: GPL-3.0-or-later
 
-pub(crate) fn run() -> cosmic::iced::Result {
-    let settings = cosmic::app::Settings::default()
-        .no_main_window(true)
-        .exit_on_close(false);
-    let (config, config_handler) = config::Config::load();
-    let flags = Flags {
-        config,
-        config_handler,
-    };
-    cosmic::app::run::<CosmicPortal>(settings, flags)
+//! The GPUI application: no window of its own, only those the requests ask for.
+
+use cosmic_gpui::{CosmicTheme, Mode};
+use gpui::{App, Global, QuitMode, UpdateGlobal as _, WindowHandle};
+use tokio::sync::mpsc;
+
+use crate::access::AccessDialog;
+use crate::remote_desktop_dialog::RemoteDesktopDialog;
+use crate::screencast_dialog::ScreencastDialog;
+use crate::subscription::{self, Appearance, Event};
+use crate::wayland::WaylandHelper;
+use crate::{access, dialog, file_chooser, remote_desktop_dialog, screencast_dialog, screenshot};
+
+/// The one dialog of a kind which may be open. A newer request, or the client
+/// giving up, replaces it, including one whose window is still opening.
+struct Slot<V: 'static> {
+    generation: u64,
+    session: Option<zbus::ObjectPath<'static>>,
+    window: Option<WindowHandle<V>>,
 }
 
-// run iced app with no main surface
-pub struct CosmicPortal {
-    pub core: app::Core,
-    pub tx: Option<tokio::sync::mpsc::Sender<subscription::Event>>,
-
-    pub config_handler: Option<cosmic_config::Config>,
-    pub config: config::Config,
-
-    pub access_args: Option<access::AccessDialogArgs>,
-
-    pub file_choosers: HashMap<window::Id, (file_chooser::Args, file_chooser::Dialog)>,
-
-    pub screenshot_args: Option<screenshot::Args>,
-    pub screencast_args: Option<screencast_dialog::Args>,
-    pub screencast_tab_model:
-        widget::segmented_button::Model<widget::segmented_button::SingleSelect>,
-    pub remote_desktop_args: Option<remote_desktop_dialog::Args>,
-    pub location_options: Vec<String>,
-    pub prev_rectangle: Option<screenshot::Rect>,
-    pub wayland_helper: Option<crate::wayland::WaylandHelper>,
-
-    pub outputs: Vec<OutputState>,
-    pub active_output: Option<WlOutput>,
+impl<V> Default for Slot<V> {
+    fn default() -> Self {
+        Self {
+            generation: 0,
+            session: None,
+            window: None,
+        }
+    }
 }
 
-#[derive(Debug, Clone)]
-pub struct OutputState {
-    pub output: WlOutput,
-    pub id: window::Id,
-    pub name: String,
-    pub logical_size: (u32, u32),
-    pub logical_pos: (i32, i32),
-    pub has_pointer: bool,
-    pub bg_source: Option<cosmic_bg_config::Source>,
-}
-
-#[derive(Debug, Clone)]
-pub enum Msg {
-    Access(access::Msg),
-    FileChooser(window::Id, file_chooser::Msg),
-    Screenshot(screenshot::Msg),
-    Screencast(screencast_dialog::Msg),
-    RemoteDesktop(remote_desktop_dialog::Msg),
-    Portal(subscription::Event),
-    Output(OutputEvent, WlOutput),
-    ConfigSetScreenshot(config::screenshot::Screenshot),
-    /// Update config from external changes
-    ConfigSubUpdate(config::Config),
-}
-
-#[derive(Clone, Debug)]
-pub struct Flags {
-    pub config_handler: Option<cosmic_config::Config>,
-    pub config: config::Config,
-}
-
-impl cosmic::Application for CosmicPortal {
-    type Executor = cosmic::executor::Default;
-
-    type Flags = Flags;
-
-    type Message = Msg;
-
-    const APP_ID: &'static str = "org.freedesktop.portal.desktop.cosmic";
-
-    fn core(&self) -> &app::Core {
-        &self.core
+impl<V> Slot<V> {
+    /// Closes what is there, and returns the number the next window must show.
+    fn replace(&mut self, session: Option<zbus::ObjectPath<'static>>, cx: &mut App) -> u64 {
+        if let Some(window) = self.window.take() {
+            dialog::close(window, cx);
+        }
+        self.session = session;
+        self.generation += 1;
+        self.generation
     }
 
-    fn core_mut(&mut self) -> &mut app::Core {
-        &mut self.core
+    fn cancel(&mut self, session: &zbus::ObjectPath<'static>, cx: &mut App) {
+        if self.session.as_ref() == Some(session) {
+            self.replace(None, cx);
+        }
     }
 
-    fn init(
-        mut core: app::Core,
-        Flags {
-            config_handler,
-            config,
-        }: Self::Flags,
-    ) -> (Self, cosmic::iced::Task<cosmic::Action<Self::Message>>) {
-        core.set_app_type(cosmic::core::AppType::System);
-        (
-            Self {
-                core,
-                config_handler,
-                config,
-                access_args: Default::default(),
-                file_choosers: Default::default(),
-                screenshot_args: Default::default(),
-                screencast_args: Default::default(),
-                screencast_tab_model: Default::default(),
-                remote_desktop_args: Default::default(),
-                location_options: Vec::new(),
-                prev_rectangle: Default::default(),
-                outputs: Default::default(),
-                active_output: Default::default(),
-                wayland_helper: None,
-                tx: None,
-            },
-            cosmic::iced::Task::none(),
-        )
-    }
-
-    fn view(&self) -> cosmic::Element<'_, Self::Message> {
-        unimplemented!()
-    }
-
-    fn view_window(&self, id: window::Id) -> cosmic::Element<'_, Self::Message> {
-        if Some(id) == self.access_args.as_ref().map(|args| args.access_id) {
-            access::view(self).map(Msg::Access)
-        } else if id == *screencast_dialog::SCREENCAST_ID {
-            screencast_dialog::view(self).map(Msg::Screencast)
-        } else if id == *remote_desktop_dialog::REMOTE_DESKTOP_ID {
-            remote_desktop_dialog::view(self).map(Msg::RemoteDesktop)
-        } else if self.outputs.iter().any(|o| o.id == id) {
-            screenshot::view(self, id).map(Msg::Screenshot)
+    /// Keeps the window which was asked for as `generation`, if that is still wanted.
+    fn opened(&mut self, generation: u64, window: WindowHandle<V>, cx: &mut App) {
+        if generation == self.generation {
+            self.window = Some(window);
         } else {
-            file_chooser::view(self, id)
+            dialog::close(window, cx);
         }
     }
+}
 
-    fn update(&mut self, message: Self::Message) -> cosmic::Task<cosmic::Action<Self::Message>> {
-        match message {
-            Msg::Access(m) => access::update_msg(self, m),
-            Msg::FileChooser(id, m) => file_chooser::update_msg(self, id, m),
-            Msg::Portal(e) => match e {
-                subscription::Event::Access(args) => access::update_args(self, args),
-                subscription::Event::FileChooser(args) => file_chooser::update_args(self, args),
-                subscription::Event::Screenshot(args) => screenshot::update_args(self, args),
-                subscription::Event::Screencast(args) => screencast_dialog::update_args(self, args),
-                subscription::Event::CancelScreencast(handle) => {
-                    screencast_dialog::cancel(self, handle)
-                }
-                subscription::Event::RemoteDesktop(args) => {
-                    remote_desktop_dialog::update_args(self, args).map(cosmic::Action::App)
-                }
-                subscription::Event::CancelRemoteDesktop(handle) => {
-                    remote_desktop_dialog::cancel(self, handle).map(cosmic::Action::App)
-                }
-                subscription::Event::Config(config) => self.update(Msg::ConfigSubUpdate(config)),
-                subscription::Event::Accent(_)
-                | subscription::Event::IsDark(_)
-                | subscription::Event::HighContrast(_) => cosmic::iced::Task::none(),
-                subscription::Event::Init(tx) => {
-                    self.tx = Some(tx);
-                    Task::none()
-                }
-                subscription::Event::NameLost => {
-                    tracing::warn!("'{}' name on bus lost. Exiting.", crate::DBUS_NAME);
-                    cosmic::iced::exit()
-                }
-            },
-            Msg::Screenshot(m) => screenshot::update_msg(self, m),
-            Msg::Screencast(m) => screencast_dialog::update_msg(self, m),
-            Msg::RemoteDesktop(m) => {
-                remote_desktop_dialog::update_msg(self, m).map(cosmic::Action::App)
-            }
-            Msg::Output(o_event, wl_output) => {
-                if self.wayland_helper.is_none()
-                    && let Some(backend) = wl_output.backend().upgrade()
-                {
-                    let conn = Connection::from_backend(backend);
-                    self.wayland_helper = Some(crate::wayland::WaylandHelper::new(conn));
-                }
+#[derive(Default)]
+struct Portal {
+    access: Slot<AccessDialog>,
+    screencast: Slot<ScreencastDialog>,
+    remote_desktop: Slot<RemoteDesktopDialog>,
+    screenshot: screenshot::Overlays,
+}
 
-                match o_event {
-                    OutputEvent::Created(Some(info))
-                        if info.name.is_some()
-                            && info.logical_size.is_some()
-                            && info.logical_position.is_some() =>
-                    {
-                        self.outputs.push(OutputState {
-                            output: wl_output,
-                            id: window::Id::unique(),
-                            name: info.name.unwrap(),
-                            logical_size: info
-                                .logical_size
-                                .map(|(w, h)| (w as u32, h as u32))
-                                .unwrap(),
-                            logical_pos: info.logical_position.unwrap(),
-                            has_pointer: false,
-                            bg_source: None,
-                        })
-                    }
-                    OutputEvent::Removed => self.outputs.retain(|o| o.output != wl_output),
-                    OutputEvent::InfoUpdate(info)
-                        if info.name.is_some()
-                            && info.logical_size.is_some()
-                            && info.logical_position.is_some() =>
-                    {
-                        if let Some(state) = self.outputs.iter_mut().find(|o| o.output == wl_output)
-                        {
-                            state.name = info.name.unwrap();
-                            state.logical_size = info
-                                .logical_size
-                                .map(|(w, h)| (w as u32, h as u32))
-                                .unwrap();
-                            state.logical_pos = info.logical_position.unwrap();
-                        } else {
-                            tracing::warn!("Updated output {:?} not found", wl_output);
-                            self.outputs.push(OutputState {
-                                output: wl_output,
-                                id: window::Id::unique(),
-                                name: info.name.unwrap(),
-                                logical_size: info
-                                    .logical_size
-                                    .map(|(w, h)| (w as u32, h as u32))
-                                    .unwrap(),
-                                logical_pos: info.logical_position.unwrap(),
-                                has_pointer: false,
-                                bg_source: None,
-                            });
-                        }
-                    }
-                    e => {
-                        tracing::warn!("Unhandled output event: {:?} {e:?}", wl_output);
-                    }
-                };
+impl Global for Portal {}
 
-                if self.prev_rectangle.is_none() {
-                    let mut rect = screenshot::Rect::default();
-                    for output in &self.outputs {
-                        rect.left = rect.left.min(output.logical_pos.0);
-                        rect.top = rect.top.min(output.logical_pos.1);
-                        rect.right = rect
-                            .right
-                            .max(output.logical_pos.0 + output.logical_size.0 as i32);
-                        rect.bottom = rect
-                            .bottom
-                            .max(output.logical_pos.1 + output.logical_size.1 as i32);
-                    }
-                    self.prev_rectangle = Some(rect);
-                }
-
-                cosmic::iced::Task::none()
-            }
-            Msg::ConfigSetScreenshot(screenshot) => {
-                match &mut self.config_handler {
-                    Some(handler) => {
-                        if let Err(e) = self.config.set_screenshot(handler, screenshot) {
-                            tracing::error!("Failed to save screenshot config: {e}")
-                        }
-                    }
-                    None => tracing::error!("Failed to save config: No config handler"),
-                }
-
-                cosmic::iced::Task::none()
-            }
-            Msg::ConfigSubUpdate(config) => {
-                self.config = config;
-                cosmic::iced::Task::none()
-            }
-        }
-    }
-
-    #[allow(clippy::collapsible_match)]
-    fn subscription(&self) -> Subscription<Self::Message> {
-        let mut subscriptions = vec![event::listen_with(|e, _, _| match e {
-            Event::PlatformSpecific(event::PlatformSpecific::Wayland(w_e)) => match w_e {
-                event::wayland::Event::Output(o_event, wl_output) => {
-                    Some(Msg::Output(o_event, wl_output))
-                }
-                _ => None,
-            },
-            _ => None,
-        })];
-        if let Some(wayland_helper) = self.wayland_helper.clone() {
-            subscriptions.push(subscription::portal_subscription(wayland_helper).map(Msg::Portal));
-        }
-        for (id, (_args, dialog)) in self.file_choosers.iter() {
-            let id = *id;
-            subscriptions.push(
-                dialog
-                    .subscription()
-                    .with(id)
-                    .map(|(id, x)| Msg::FileChooser(id, x)),
+fn handle(event: Event, cx: &mut App) {
+    Portal::update_global(cx, |portal, cx| match event {
+        Event::Access(args) => {
+            let generation = portal.access.replace(None, cx);
+            dialog::open(
+                "access portal",
+                gpui::layer_shell::Layer::Top,
+                gpui::layer_shell::KeyboardInteractivity::OnDemand,
+                cx,
+                |window, cx| access::AccessDialog::new(args, window, cx),
+                move |window, cx| {
+                    Portal::update_global(cx, |portal, cx| {
+                        portal.access.opened(generation, window, cx)
+                    })
+                },
             );
         }
-        Subscription::batch(subscriptions)
-    }
-
-    fn system_theme_mode_update(
-        &mut self,
-        _keys: &[&'static str],
-        new_theme: &cosmic::cosmic_theme::ThemeMode,
-    ) -> app::Task<Self::Message> {
-        let old = self.core.system_is_dark();
-        let new = new_theme.is_dark;
-        if new != old
-            && let Some(tx) = self.tx.clone()
-        {
-            tokio::spawn(async move {
-                _ = tx.send(subscription::Event::IsDark(new)).await;
+        Event::FileChooser(args) => file_chooser::show(args, cx),
+        Event::Screenshot(args) => portal.screenshot.show(args, cx),
+        Event::Screencast(args) => {
+            let session = args.session_handle.clone();
+            let generation = portal.screencast.replace(Some(session), cx);
+            screencast_dialog::open(args, cx, move |window, cx| {
+                Portal::update_global(cx, |portal, cx| {
+                    portal.screencast.opened(generation, window, cx)
+                })
             });
         }
-        Task::none()
-    }
-
-    fn system_theme_update(
-        &mut self,
-        _keys: &[&'static str],
-        new_theme: &cosmic::cosmic_theme::Theme,
-    ) -> cosmic::iced::Task<cosmic::Action<Self::Message>> {
-        let old = self.core.system_theme().cosmic();
-        let mut msgs = Vec::with_capacity(3);
-
-        if old.accent_color() != new_theme.accent_color() {
-            msgs.push(subscription::Event::Accent(new_theme.accent_color()));
+        Event::CancelScreencast(session) => portal.screencast.cancel(&session, cx),
+        Event::RemoteDesktop(args) => {
+            let session = args.session_handle.clone();
+            let generation = portal.remote_desktop.replace(Some(session), cx);
+            remote_desktop_dialog::open(args, cx, move |window, cx| {
+                Portal::update_global(cx, |portal, cx| {
+                    portal.remote_desktop.opened(generation, window, cx)
+                })
+            });
         }
-        if old.is_high_contrast != new_theme.is_high_contrast {
-            msgs.push(subscription::Event::HighContrast(
-                new_theme.is_high_contrast,
+        Event::CancelRemoteDesktop(session) => portal.remote_desktop.cancel(&session, cx),
+        Event::Stop => {
+            tracing::warn!("'{}' is not ours. Exiting.", crate::DBUS_NAME);
+            cx.quit();
+        }
+    });
+}
+
+pub(crate) fn run() -> anyhow::Result<()> {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    let wayland = wayland_client::Connection::connect_to_env()?;
+    let wayland_helper = WaylandHelper::new(wayland.clone());
+    read_wayland_events(wayland)?;
+    let tokio = runtime.handle().clone();
+
+    gpui_platform::application()
+        .with_quit_mode(QuitMode::Explicit)
+        .run(move |cx: &mut App| {
+            // zbus and the tasks the requests spawn need the runtime.
+            let _runtime = tokio.enter();
+            CosmicTheme::set_mode(Mode::System, cx);
+            CosmicTheme::follow_changes(cx);
+            cosmic_files_gpui::init(cx);
+            cx.set_global(Portal::default());
+
+            let (events, mut requests) = mpsc::channel(10);
+            let (changes, appearance) = mpsc::unbounded_channel();
+            let theme = CosmicTheme::get(cx).clone();
+            tokio.spawn(subscription::serve(
+                wayland_helper,
+                theme,
+                events,
+                appearance,
             ));
-        }
-        {
-            if let Some(tx) = self.tx.clone() {
-                tokio::spawn(async move {
-                    for msg in msgs {
-                        _ = tx.send(msg).await;
-                    }
-                });
+            cx.observe_global::<CosmicTheme>(move |cx| {
+                let _ = changes.send(Appearance::from(CosmicTheme::get(cx)));
+            })
+            .detach();
+            cx.spawn(async move |cx| {
+                while let Some(event) = requests.recv().await {
+                    cx.update(|cx| handle(event, cx));
+                }
+            })
+            .detach();
+        });
+    Ok(())
+}
+
+/// Reads the capture connection's socket. The shared helper only dispatches what another thread has
+/// read: under libcosmic that was iced's event loop. Without this, captures never finish.
+fn read_wayland_events(connection: wayland_client::Connection) -> std::io::Result<()> {
+    struct Reader;
+    std::thread::Builder::new()
+        .name("wayland-reader".into())
+        .spawn(move || {
+            let mut queue = connection.new_event_queue::<Reader>();
+            loop {
+                // Nothing is ever queued here; the call is for the socket read it makes.
+                if let Err(err) = queue.blocking_dispatch(&mut Reader) {
+                    tracing::error!("wayland read: {err}");
+                    break;
+                }
             }
-        }
-        Task::none()
-    }
+        })?;
+    Ok(())
 }

@@ -1,35 +1,29 @@
-use crate::app::CosmicPortal;
-use crate::fl;
-use crate::wayland::{CaptureSource, WaylandHelper};
-use crate::widget::keyboard_wrapper::KeyboardWrapper;
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! The screen and window picker of the screencast portal, which the remote
+//! desktop dialog shares.
+
 use ashpd::desktop::screencast::SourceType;
 use ashpd::enumflags2::BitFlags;
-use cosmic::desktop::IconSourceExt;
-use cosmic::iced::keyboard::Key;
-use cosmic::iced::keyboard::key::Named;
-use cosmic::iced::{self, window};
-use fde::IconSource;
-
-use cosmic::desktop::fde;
-use cosmic::iced::platform_specific::shell::commands::layer_surface::{
-    KeyboardInteractivity, Layer, destroy_layer_surface,
-};
-use cosmic::iced::runtime::platform_specific::wayland::layer_surface::SctkLayerSurfaceSettings;
-use cosmic::widget::autosize;
-use cosmic::{theme, widget};
-use cosmic_client_toolkit::sctk::output::OutputInfo;
-use cosmic_client_toolkit::toplevel_info::ToplevelInfo;
+use cosmic_gpui::{Button, ButtonKind, CosmicTheme, lookup_icon, radius, rgba};
 use fde::unicase::Ascii;
 use fde::{DesktopEntry, get_languages_from_env};
-use std::mem;
-use std::sync::LazyLock;
+use freedesktop_desktop_entry as fde;
+use gpui::layer_shell::{KeyboardInteractivity, Layer};
+use gpui::prelude::*;
+use gpui::{
+    AnyElement, App, Context, Entity, FocusHandle, IntoElement, ObjectFit, Render, RenderImage,
+    SharedString, Window, WindowHandle, div, img, px,
+};
+use std::path::PathBuf;
+use std::sync::Arc;
 use tokio::sync::mpsc;
 use wayland_client::protocol::wl_output::WlOutput;
 use wayland_protocols::ext::foreign_toplevel_list::v1::client::ext_foreign_toplevel_handle_v1::ExtForeignToplevelHandleV1;
 
-pub static SCREENCAST_ID: LazyLock<window::Id> = LazyLock::new(window::Id::unique);
-pub static SCREENCAST_WIDGET_ID: LazyLock<widget::Id> =
-    LazyLock::new(|| widget::Id::new("screencast".to_string()));
+use crate::dialog::{self, Card, Key, Reply};
+use crate::fl;
+use crate::wayland::{CaptureSource, WaylandHelper};
 
 pub async fn hide_screencast_prompt(
     subscription_tx: &mpsc::Sender<crate::subscription::Event>,
@@ -42,6 +36,7 @@ pub async fn hide_screencast_prompt(
         .await;
 }
 
+/// `None` if the person cancelled.
 pub async fn show_screencast_prompt(
     subscription_tx: &mpsc::Sender<crate::subscription::Event>,
     session_handle: &zbus::ObjectPath<'_>,
@@ -52,31 +47,27 @@ pub async fn show_screencast_prompt(
 ) -> Option<CaptureSources> {
     let locales = get_languages_from_env();
     let desktop_entries = load_desktop_entries(&locales).await;
-
-    let (outputs, toplevels) = gather_capture_sources(wayland_helper, &desktop_entries).await;
-
+    let sources = gather_capture_sources(wayland_helper, &desktop_entries).await;
     let app_name = get_desktop_entry(&desktop_entries, &app_id)
         .and_then(|x| Some(x.name(&locales)?.into_owned()));
 
     let (tx, mut rx) = mpsc::channel(1);
     let args = Args {
         session_handle: session_handle.to_owned(),
-        outputs,
-        toplevels,
+        app_name,
         multiple,
         source_types,
-        app_name,
+        sources,
         tx,
-        capture_sources: Default::default(),
     };
     subscription_tx
         .send(crate::subscription::Event::Screencast(args))
         .await
-        .unwrap();
-    rx.recv().await.unwrap()
+        .ok()?;
+    rx.recv().await.flatten()
 }
 
-async fn load_desktop_entries(locales: &[String]) -> Vec<DesktopEntry> {
+pub(crate) async fn load_desktop_entries(locales: &[String]) -> Vec<DesktopEntry> {
     let mut entries = Vec::new();
     for p in fde::Iter::new(fde::default_paths()) {
         if let Ok(data) = tokio::fs::read_to_string(&p).await
@@ -88,95 +79,11 @@ async fn load_desktop_entries(locales: &[String]) -> Vec<DesktopEntry> {
     entries
 }
 
-fn get_desktop_entry<'a>(entries: &'a [DesktopEntry], id: &str) -> Option<&'a DesktopEntry> {
+pub(crate) fn get_desktop_entry<'a>(
+    entries: &'a [DesktopEntry],
+    id: &str,
+) -> Option<&'a DesktopEntry> {
     fde::find_app_by_id(entries, Ascii::new(id))
-}
-
-/// Gather the capturable outputs (with a thumbnail) and toplevel windows, shared
-/// between the screencast dialog and the remote-desktop dialog.
-pub(crate) async fn gather_capture_sources(
-    wayland_helper: &WaylandHelper,
-    desktop_entries: &[DesktopEntry],
-) -> (
-    Vec<(WlOutput, OutputInfo, Option<widget::image::Handle>)>,
-    Vec<(ToplevelInfo, Option<String>)>,
-) {
-    let toplevels = wayland_helper
-        .toplevels()
-        .into_iter()
-        .map(|info| {
-            let icon = get_desktop_entry(desktop_entries, &info.app_id)
-                .and_then(|x| Some(x.icon()?.to_string()));
-            (info, icon)
-        })
-        .collect();
-
-    let mut outputs = Vec::new();
-    for output in wayland_helper.outputs() {
-        let Some(info) = wayland_helper.output_info(&output) else {
-            continue;
-        };
-        let source = CaptureSource::Output(output.clone());
-        let image = wayland_helper
-            .capture_source_shm(source, false)
-            .await
-            .and_then(|image| image.image_transformed().ok())
-            .map(|image| {
-                widget::image::Handle::from_rgba(image.width(), image.height(), image.into_vec())
-            });
-        outputs.push((output, info, image));
-    }
-
-    // Order outputs by their position in the display arrangement
-    outputs.sort_by_key(|(_, info, _)| info.logical_position.unwrap_or((i32::MAX, i32::MAX)));
-
-    (outputs, toplevels)
-}
-
-fn create_dialog() -> cosmic::Task<cosmic::Action<crate::app::Msg>> {
-    cosmic::surface::surface_task::<crate::app::Msg>(cosmic::surface::action::simple_layer_shell::<
-        crate::app::Msg,
-    >(
-        Default::default,
-        move || SctkLayerSurfaceSettings {
-            id: *SCREENCAST_ID,
-            keyboard_interactivity: KeyboardInteractivity::Exclusive,
-            namespace: "screencast".into(),
-            layer: Layer::Overlay,
-            size: None,
-            ..Default::default()
-        },
-        None::<fn() -> cosmic::Element<'static, cosmic::Action<crate::app::Msg>>>,
-    ))
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Tab {
-    Outputs,
-    Windows,
-}
-
-#[derive(Debug, Clone)]
-pub struct Args {
-    session_handle: zbus::ObjectPath<'static>,
-    multiple: bool,
-    source_types: BitFlags<SourceType>,
-    outputs: Vec<(WlOutput, OutputInfo, Option<widget::image::Handle>)>,
-    toplevels: Vec<(ToplevelInfo, Option<String>)>,
-    app_name: Option<String>,
-    // Should be oneshot, but need `Clone` bound
-    tx: mpsc::Sender<Option<CaptureSources>>,
-    capture_sources: CaptureSources,
-}
-
-impl Args {
-    fn send_response(self, response: Option<CaptureSources>) {
-        tokio::spawn(async move {
-            if let Err(err) = self.tx.send(response).await {
-                tracing::error!("Failed to send screencast event: {}", err);
-            }
-        });
-    }
 }
 
 // TODO order?
@@ -219,393 +126,406 @@ impl CaptureSources {
     }
 }
 
-#[derive(Clone, Debug)]
-pub enum Msg {
-    ActivateTab(widget::segmented_button::Entity),
-    SelectOutput(WlOutput),
-    SelectToplevel(ExtForeignToplevelHandleV1),
-    Share,
-    Cancel,
+/// Gathers the outputs, each with a thumbnail, and the windows which can be captured.
+pub(crate) async fn gather_capture_sources(
+    wayland_helper: &WaylandHelper,
+    desktop_entries: &[DesktopEntry],
+) -> Sources {
+    let toplevels = wayland_helper
+        .toplevels()
+        .into_iter()
+        .map(|info| ToplevelSource {
+            icon: get_desktop_entry(desktop_entries, &info.app_id)
+                .and_then(|x| lookup_icon(x.icon()?)),
+            title: info.title.clone().into(),
+            handle: info.foreign_toplevel.clone(),
+        })
+        .collect();
+
+    let mut outputs = Vec::new();
+    for output in wayland_helper.outputs() {
+        let Some(info) = wayland_helper.output_info(&output) else {
+            continue;
+        };
+        let image = wayland_helper
+            .capture_source_shm(CaptureSource::Output(output.clone()), false)
+            .await
+            .and_then(|image| image.image_transformed().ok())
+            .and_then(|image| {
+                cosmic_gpui::rgba_image(image.width(), image.height(), image.as_raw())
+            });
+        let (x, y) = info.logical_position.unwrap_or((0, 0));
+        let (width, height) = info.logical_size.unwrap_or((1920, 1080));
+        outputs.push(OutputSource {
+            output,
+            name: info.name.clone().unwrap_or_default().into(),
+            geometry: (x, y, width.max(1), height.max(1)),
+            image,
+        });
+    }
+    // In the order of the display arrangement.
+    outputs.sort_by_key(|source| (source.geometry.0, source.geometry.1));
+
+    Sources { outputs, toplevels }
 }
 
-pub(crate) fn active_tab(
-    tab_model: &widget::segmented_button::Model<widget::segmented_button::SingleSelect>,
-) -> Tab {
-    tab_model
-        .active_data::<Tab>()
-        .copied()
-        .unwrap_or(Tab::Outputs)
+pub(crate) struct OutputSource {
+    output: WlOutput,
+    name: SharedString,
+    /// Logical `(x, y, width, height)`.
+    geometry: (i32, i32, i32, i32),
+    image: Option<Arc<RenderImage>>,
 }
 
-pub(crate) fn has_tab(
-    tab_model: &widget::segmented_button::Model<widget::segmented_button::SingleSelect>,
-    tab: Tab,
-) -> bool {
-    tab_model
-        .iter()
-        .any(|entity| tab_model.data::<Tab>(entity) == Some(&tab))
+pub(crate) struct ToplevelSource {
+    handle: ExtForeignToplevelHandleV1,
+    title: SharedString,
+    icon: Option<PathBuf>,
 }
 
-/// Populate the source-picker tabs, shared between the screencast and
-/// remote-desktop dialogs.
-pub(crate) fn update_tab_model(
-    tab_model: &mut widget::segmented_button::Model<widget::segmented_button::SingleSelect>,
-    source_types: BitFlags<SourceType>,
-    toplevels: &[(ToplevelInfo, Option<String>)],
-) {
-    tab_model.clear();
+#[derive(Default)]
+pub(crate) struct Sources {
+    outputs: Vec<OutputSource>,
+    toplevels: Vec<ToplevelSource>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Tab {
+    Outputs,
+    Windows,
+}
+
+/// Which kinds of source to offer. Windows are left out when there are none,
+/// unless they are all that was asked for.
+fn tabs(source_types: BitFlags<SourceType>, has_toplevels: bool) -> Vec<Tab> {
     let outputs = source_types.contains(SourceType::Monitor);
-    let windows = source_types.contains(SourceType::Window) && (!toplevels.is_empty() || !outputs);
+    let windows = source_types.contains(SourceType::Window) && (has_toplevels || !outputs);
+    let mut tabs = Vec::new();
     if outputs {
-        tab_model.insert().data(Tab::Outputs).text(fl!("output"));
+        tabs.push(Tab::Outputs);
     }
     if windows {
-        tab_model.insert().data(Tab::Windows).text(fl!("window"));
+        tabs.push(Tab::Windows);
     }
-    tab_model.activate_position(0);
+    tabs
 }
 
-/// The shared source-picker control: a tab bar plus, for the active tab, the
-/// outputs laid out by display arrangement or the list of windows. Generic over
-/// the dialog's message type so both the screencast and remote-desktop dialogs
-/// can reuse it.
-pub(crate) fn sources_view<'a, M, FTab, FOut, FTop>(
-    tab_model: &'a widget::segmented_button::Model<widget::segmented_button::SingleSelect>,
-    outputs: &'a [(WlOutput, OutputInfo, Option<widget::image::Handle>)],
-    toplevels: &'a [(ToplevelInfo, Option<String>)],
-    selected: &'a CaptureSources,
-    on_tab: FTab,
-    on_output: FOut,
-    on_toplevel: FTop,
-) -> cosmic::Element<'a, M>
-where
-    M: Clone + 'static,
-    FTab: Fn(widget::segmented_button::Entity) -> M + 'static,
-    FOut: Fn(WlOutput) -> M,
-    FTop: Fn(ExtForeignToplevelHandleV1) -> M,
-{
-    let list: cosmic::Element<M> = match active_tab(tab_model) {
-        Tab::Outputs => {
-            // Position each output to match the display arrangement (as in the
-            // cosmic-settings display page), scaled to fit the dialog.
-            let geometry = |info: &OutputInfo| {
-                let (x, y) = info.logical_position.unwrap_or((0, 0));
-                let (w, h) = info.logical_size.unwrap_or((1920, 1080));
-                (x, y, w.max(1), h.max(1))
-            };
+/// `(x, y, width, height)` on screen.
+type Region = (f32, f32, f32, f32);
 
-            let (mut min_x, mut min_y) = (i32::MAX, i32::MAX);
-            let (mut max_x, mut max_y) = (i32::MIN, i32::MIN);
-            for (_, info, _) in outputs {
-                let (x, y, w, h) = geometry(info);
-                min_x = min_x.min(x);
-                min_y = min_y.min(y);
-                max_x = max_x.max(x + w);
-                max_y = max_y.max(y + h);
-            }
-            let bbox_w = (max_x - min_x).max(1) as f32;
-            let bbox_h = (max_y - min_y).max(1) as f32;
+/// Where each display goes when the arrangement is scaled into `target`, as
+/// `(x, y, width, height)`, and the size of the whole.
+fn arrangement(
+    geometry: &[(i32, i32, i32, i32)],
+    target: (f32, f32),
+    gap: f32,
+) -> (Vec<Region>, (f32, f32)) {
+    let min_x = geometry.iter().map(|g| g.0).min().unwrap_or(0);
+    let min_y = geometry.iter().map(|g| g.1).min().unwrap_or(0);
+    let max_x = geometry.iter().map(|g| g.0 + g.2).max().unwrap_or(1);
+    let max_y = geometry.iter().map(|g| g.1 + g.3).max().unwrap_or(1);
+    let width = (max_x - min_x).max(1) as f32;
+    let height = (max_y - min_y).max(1) as f32;
+    let scale = (target.0 / width).min(target.1 / height);
+    let regions = geometry
+        .iter()
+        .map(|&(x, y, w, h)| {
+            (
+                (x - min_x) as f32 * scale + gap / 2.0,
+                (y - min_y) as f32 * scale + gap / 2.0,
+                (w as f32 * scale - gap).max(1.0),
+                (h as f32 * scale - gap).max(1.0),
+            )
+        })
+        .collect();
+    (regions, (width * scale, height * scale))
+}
 
-            // Scale the arrangement to fit a target area, and inset each region so
-            // adjacent screens have a gap.
-            const TARGET_W: f32 = 520.0;
-            const TARGET_H: f32 = 320.0;
-            const GAP: f32 = 6.0;
-            let scale = (TARGET_W / bbox_w).min(TARGET_H / bbox_h);
+/// The source picker: a tab for screens and one for windows.
+pub(crate) struct Picker {
+    sources: Sources,
+    pub selected: CaptureSources,
+    pub tabs: Vec<Tab>,
+    tab: Tab,
+    multiple: bool,
+}
 
-            let mut children = Vec::new();
-            let mut messages = Vec::new();
-            let mut regions = Vec::new();
-            let mut labels = Vec::new();
-            let mut selected_flags = Vec::new();
-            for (output, info, image) in outputs {
-                let (x, y, w, h) = geometry(info);
-                let region = iced::core::Rectangle {
-                    x: (x - min_x) as f32 * scale + GAP / 2.0,
-                    y: (y - min_y) as f32 * scale + GAP / 2.0,
-                    width: (w as f32 * scale - GAP).max(1.0),
-                    height: (h as f32 * scale - GAP).max(1.0),
-                };
-                let is_selected = selected.outputs.contains(output);
-                let msg = on_output(output.clone());
-                children.push(output_thumb_button(
-                    is_selected,
-                    image.as_ref(),
-                    region.width,
-                    region.height,
-                    msg.clone(),
-                ));
-                messages.push(msg);
-                labels.push(info.name.clone().unwrap_or_default());
-                selected_flags.push(is_selected);
-                regions.push(region);
-            }
-
-            let total = iced::core::Size::new(bbox_w * scale, bbox_h * scale);
-            let arrangement = crate::widget::output_arrangement::OutputArrangement::new(
-                children,
-                messages,
-                regions,
-                labels,
-                selected_flags,
-                total,
-            );
-            widget::container(arrangement)
-                .width(iced::Length::Fill)
-                .align_x(iced::Alignment::Center)
-                .into()
+impl Picker {
+    pub fn new(sources: Sources, source_types: BitFlags<SourceType>, multiple: bool) -> Self {
+        let tabs = tabs(source_types, !sources.toplevels.is_empty());
+        Self {
+            sources,
+            selected: CaptureSources::default(),
+            tab: tabs.first().copied().unwrap_or(Tab::Outputs),
+            tabs,
+            multiple,
         }
-        Tab::Windows => {
-            let mut list = widget::ListColumn::new();
-            for (toplevel_info, icon) in toplevels {
-                let icon = IconSource::from_unknown(icon.as_deref().unwrap_or_default());
-                let label = &toplevel_info.title;
-                let is_selected = selected.toplevels.contains(&toplevel_info.foreign_toplevel);
-                list = list.add(toplevel_button(
-                    label,
-                    is_selected,
-                    icon,
-                    on_toplevel(toplevel_info.foreign_toplevel.clone()),
-                ));
-            }
-            if toplevels.len() > 8 {
-                widget::container(cosmic::widget::scrollable(list))
-                    .max_height(380.)
-                    .width(iced::Length::Fill)
-                    .into()
-            } else {
-                list.into()
-            }
-        }
-    };
+    }
 
-    let mut children = Vec::with_capacity(2);
-    if tab_model.iter().count() > 1 {
-        children.push(
-            widget::tab_bar::horizontal(tab_model)
-                .on_activate(on_tab)
-                .into(),
+    fn outputs(&self, cx: &mut Context<Self>) -> AnyElement {
+        let geometry: Vec<_> = self.sources.outputs.iter().map(|o| o.geometry).collect();
+        let (regions, (width, height)) = arrangement(&geometry, (520.0, 320.0), 6.0);
+        let theme = CosmicTheme::get(cx);
+        let accent = rgba(theme.accent_color());
+        let background = theme.background(false);
+        let (idle, label_bg, label_fg) = (
+            rgba(background.divider),
+            rgba(background.component.base),
+            rgba(background.component.on),
+        );
+        let corner = radius(theme.radius_s());
+        let thumbnails = self.sources.outputs.iter().zip(regions).enumerate().map(
+            |(i, (source, (x, y, w, h)))| {
+                let selected = self.selected.outputs.contains(&source.output);
+                let output = source.output.clone();
+                div()
+                    .id(("output", i))
+                    .tab_index(0)
+                    .absolute()
+                    .left(px(x))
+                    .top(px(y))
+                    .w(px(w))
+                    .h(px(h))
+                    .border_2()
+                    .border_color(if selected { accent } else { idle })
+                    .focus_visible(move |s| s.border_color(label_fg))
+                    .rounded(corner)
+                    .overflow_hidden()
+                    .cursor_pointer()
+                    .children(
+                        source
+                            .image
+                            .clone()
+                            .map(|image| img(image).size_full().object_fit(ObjectFit::Fill)),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(4.0))
+                            .bottom(px(4.0))
+                            .px(px(6.0))
+                            .rounded(corner)
+                            .bg(if selected { accent } else { label_bg })
+                            .text_color(label_fg)
+                            .child(source.name.clone()),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.selected.toggle_output(output.clone(), this.multiple);
+                        cx.notify();
+                    }))
+            },
+        );
+        div()
+            .flex()
+            .justify_center()
+            .child(
+                div()
+                    .relative()
+                    .w(px(width))
+                    .h(px(height))
+                    .children(thumbnails),
+            )
+            .into_any_element()
+    }
+
+    fn windows(&self, cx: &mut Context<Self>) -> AnyElement {
+        let color = rgba(CosmicTheme::get(cx).background(false).on);
+        let rows = self
+            .sources
+            .toplevels
+            .iter()
+            .enumerate()
+            .map(|(i, source)| {
+                let selected = self.selected.toplevels.contains(&source.handle);
+                let handle = source.handle.clone();
+                let mark = if selected { "✓ " } else { "" };
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(12.0))
+                    .child(match source.icon.clone() {
+                        Some(path) => cosmic_gpui::icon(path, px(24.0), color),
+                        None => div().size(px(24.0)).flex_none().into_any_element(),
+                    })
+                    .child(
+                        div().flex_1().min_w_0().child(
+                            Button::new(("window", i), format!("{mark}{}", source.title))
+                                .kind(ButtonKind::Text)
+                                .selected(selected)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.selected.toggle_toplevel(handle.clone(), this.multiple);
+                                    cx.notify();
+                                })),
+                        ),
+                    )
+            });
+        div()
+            .id("windows")
+            .flex()
+            .flex_col()
+            .gap(px(4.0))
+            .max_h(px(380.0))
+            .overflow_y_scroll()
+            .children(rows)
+            .into_any_element()
+    }
+}
+
+impl Render for Picker {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let tabs = (self.tabs.len() > 1).then(|| {
+            div()
+                .flex()
+                .justify_center()
+                .gap(px(8.0))
+                .children(self.tabs.iter().copied().map(|tab| {
+                    let (id, label) = match tab {
+                        Tab::Outputs => ("outputs-tab", fl!("output")),
+                        Tab::Windows => ("windows-tab", fl!("window")),
+                    };
+                    Button::new(id, label)
+                        .kind(ButtonKind::Text)
+                        .selected(self.tab == tab)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.tab = tab;
+                            cx.notify();
+                        }))
+                }))
+        });
+        let list = match self.tab {
+            Tab::Outputs => self.outputs(cx),
+            Tab::Windows => self.windows(cx),
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .children(tabs)
+            .child(list)
+    }
+}
+
+pub(crate) struct Args {
+    pub session_handle: zbus::ObjectPath<'static>,
+    app_name: Option<String>,
+    multiple: bool,
+    source_types: BitFlags<SourceType>,
+    sources: Sources,
+    tx: mpsc::Sender<Option<CaptureSources>>,
+}
+
+pub(crate) struct ScreencastDialog {
+    app_name: Option<String>,
+    picker: Entity<Picker>,
+    reply: Reply<Option<CaptureSources>>,
+    focus: FocusHandle,
+}
+
+impl ScreencastDialog {
+    fn new(args: Args, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let focus = cx.focus_handle();
+        window.focus(&focus, cx);
+        let picker = cx.new(|_| Picker::new(args.sources, args.source_types, args.multiple));
+        cx.observe(&picker, |_, _, cx| cx.notify()).detach();
+        Self {
+            app_name: args.app_name,
+            picker,
+            reply: Reply::new(args.tx, || None),
+            focus,
+        }
+    }
+
+    fn share(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let selected = self.picker.read(cx).selected.clone();
+        // Sharing nothing is not an answer, however it was asked for.
+        if !selected.is_empty() {
+            self.reply.send(Some(selected));
+            window.remove_window();
+        }
+    }
+
+    fn cancel(&mut self, window: &mut Window) {
+        self.reply.send(None);
+        window.remove_window();
+    }
+}
+
+pub(crate) fn open(
+    args: Args,
+    cx: &mut App,
+    opened: impl FnOnce(WindowHandle<ScreencastDialog>, &mut App) + 'static,
+) {
+    dialog::open(
+        "screencast",
+        Layer::Overlay,
+        KeyboardInteractivity::Exclusive,
+        cx,
+        |window, cx| ScreencastDialog::new(args, window, cx),
+        opened,
+    );
+}
+
+impl Render for ScreencastDialog {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let unknown = fl!("unknown-application");
+        let app_name = self.app_name.as_deref().unwrap_or(&unknown);
+        let nothing = self.picker.read(cx).selected.is_empty();
+        let buttons = vec![
+            Button::new("cancel", fl!("cancel"))
+                .on_click(cx.listener(|this, _, window, _| this.cancel(window)))
+                .into_any_element(),
+            Button::new("share", fl!("share"))
+                .kind(ButtonKind::Suggested)
+                .disabled(nothing)
+                .on_click(cx.listener(|this, _, window, cx| this.share(window, cx)))
+                .into_any_element(),
+        ];
+        let card = dialog::card(
+            Card {
+                title: fl!("share-screen").into(),
+                body: fl!("share-screen", "description", app_name = app_name).into(),
+                icon: None,
+                controls: vec![self.picker.clone().into_any_element()],
+                tertiary: None,
+                buttons,
+            },
+            cx,
+        );
+        card.track_focus(&self.focus)
+            .on_key_down(cx.listener(|this, event, window, cx| {
+                match dialog::key(event, &this.focus, window, cx) {
+                    Some(Key::Accept) => this.share(window, cx),
+                    Some(Key::Cancel) => this.cancel(window),
+                    None => {}
+                }
+            }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_are_offered_when_there_are_some_or_nothing_else() {
+        let both = SourceType::Monitor | SourceType::Window;
+        assert_eq!(tabs(both, true), [Tab::Outputs, Tab::Windows]);
+        assert_eq!(tabs(both, false), [Tab::Outputs]);
+        assert_eq!(tabs(SourceType::Window.into(), false), [Tab::Windows]);
+        assert_eq!(tabs(SourceType::Monitor.into(), true), [Tab::Outputs]);
+    }
+
+    #[test]
+    fn displays_keep_their_places_when_scaled() {
+        let (regions, size) = arrangement(
+            &[(-1000, 0, 1000, 500), (0, 0, 1000, 500)],
+            (500.0, 500.0),
+            0.0,
+        );
+        assert_eq!(size, (500.0, 125.0));
+        assert_eq!(
+            regions,
+            [(0.0, 0.0, 250.0, 125.0), (250.0, 0.0, 250.0, 125.0)]
         );
     }
-    children.push(list);
-
-    widget::column::with_children(children).spacing(8).into()
-}
-
-pub fn update_msg(
-    portal: &mut CosmicPortal,
-    msg: Msg,
-) -> cosmic::Task<cosmic::Action<crate::app::Msg>> {
-    let Some(args) = portal.screencast_args.as_mut() else {
-        return cosmic::Task::none();
-    };
-
-    match msg {
-        Msg::ActivateTab(tab) => {
-            portal.screencast_tab_model.activate(tab);
-        }
-        Msg::SelectOutput(output) => {
-            args.capture_sources.toggle_output(output, args.multiple);
-        }
-        Msg::SelectToplevel(toplevel) => {
-            args.capture_sources
-                .toggle_toplevel(toplevel, args.multiple);
-        }
-        Msg::Share => {
-            // Enter reaches this without going through the disabled button.
-            if let Some(mut args) = portal
-                .screencast_args
-                .take_if(|args| !args.capture_sources.is_empty())
-            {
-                let response = mem::take(&mut args.capture_sources);
-                args.send_response(Some(response));
-                return destroy_layer_surface(*SCREENCAST_ID);
-            }
-        }
-        Msg::Cancel => {
-            if let Some(args) = portal.screencast_args.take() {
-                args.send_response(None);
-                return destroy_layer_surface(*SCREENCAST_ID);
-            }
-        }
-    }
-    cosmic::Task::none()
-}
-
-pub fn update_args(
-    portal: &mut CosmicPortal,
-    args: Args,
-) -> cosmic::Task<cosmic::Action<crate::app::Msg>> {
-    // If the dialog is already open, cancel previous request, but re-use dialog surface
-    let command = if let Some(args) = portal.screencast_args.take() {
-        args.send_response(None);
-        cosmic::Task::none()
-    } else {
-        create_dialog()
-    };
-
-    update_tab_model(
-        &mut portal.screencast_tab_model,
-        args.source_types,
-        &args.toplevels,
-    );
-
-    portal.screencast_args = Some(args);
-
-    command
-}
-
-pub fn cancel(
-    portal: &mut CosmicPortal,
-    session_handle: zbus::ObjectPath<'static>,
-) -> cosmic::Task<cosmic::Action<crate::app::Msg>> {
-    if portal
-        .screencast_args
-        .as_ref()
-        .is_some_and(|args| args.session_handle == session_handle)
-    {
-        let args = portal.screencast_args.take().unwrap();
-        args.send_response(None);
-        destroy_layer_surface(*SCREENCAST_ID)
-    } else {
-        cosmic::Task::none()
-    }
-}
-
-fn output_button_appearance(
-    theme: &cosmic::Theme,
-    is_active: bool,
-    hovered: bool,
-) -> widget::button::Style {
-    let cosmic = theme.cosmic();
-    let mut appearance = widget::button::Style::new();
-    appearance.border_radius = cosmic.corner_radii.radius_s.into();
-    if is_active {
-        appearance.border_width = 2.0;
-        appearance.border_color = cosmic.accent.base.into();
-    }
-    if hovered {
-        appearance.background = Some(iced::Background::Color(cosmic.button.base.into()));
-    }
-    appearance
-}
-
-fn output_thumb_button<'a, M: Clone + 'static>(
-    is_selected: bool,
-    image_handle: Option<&'a widget::image::Handle>,
-    width: f32,
-    height: f32,
-    msg: M,
-) -> cosmic::Element<'a, M> {
-    let content: cosmic::Element<'a, M> = match image_handle {
-        Some(image_handle) => widget::image::Image::new(image_handle.clone())
-            .width(iced::Length::Fill)
-            .height(iced::Length::Fill)
-            .content_fit(iced::ContentFit::Fill)
-            .into(),
-        None => widget::container(widget::text(""))
-            .width(iced::Length::Fill)
-            .height(iced::Length::Fill)
-            .into(),
-    };
-
-    widget::button::custom(content)
-        .width(iced::Length::Fixed(width))
-        .height(iced::Length::Fixed(height))
-        .padding(0)
-        .selected(is_selected)
-        .class(cosmic::theme::Button::Custom {
-            active: Box::new(move |_focused, theme| {
-                output_button_appearance(theme, is_selected, false)
-            }),
-            disabled: Box::new(|_theme| unreachable!()),
-            hovered: Box::new(move |_focused, theme| {
-                output_button_appearance(theme, is_selected, true)
-            }),
-            pressed: Box::new(move |_focused, theme| {
-                output_button_appearance(theme, is_selected, true)
-            }),
-        })
-        .on_press(msg)
-        .into()
-}
-
-fn toplevel_button<'a, M: Clone + 'static>(
-    label: &'a str,
-    is_selected: bool,
-    icon: IconSource,
-    msg: M,
-) -> cosmic::Element<'a, M> {
-    let text = widget::text(label).class(theme::style::Text::Custom(|theme| {
-        let container = theme.current_container();
-        iced::core::widget::text::Style {
-            color: Some(container.on.into()),
-            ..Default::default()
-        }
-    }));
-    let button = widget::button::custom(text)
-        .width(iced::Length::Fill)
-        .padding(0)
-        // TODO hover style? Etc.
-        // .style(theme::style::Button::Text)
-        .class(theme::style::Button::Transparent)
-        .selected(is_selected)
-        .on_press(msg);
-    let mut children = Vec::new();
-    children.push(icon.as_cosmic_icon().icon().size(24).into());
-    children.push(button.into());
-    // TODO
-    if is_selected {
-        children.push(widget::text("✓").into());
-    }
-    widget::row::with_children(children).spacing(12).into()
-}
-
-pub(crate) fn view(portal: &CosmicPortal) -> cosmic::Element<'_, Msg> {
-    let Some(args) = portal.screencast_args.as_ref() else {
-        return widget::space::horizontal()
-            .width(iced::Length::Fixed(1.0))
-            .into();
-    };
-    let cancel_button = widget::button::standard(fl!("cancel")).on_press(Msg::Cancel);
-    let mut share_button =
-        widget::button::standard(fl!("share")).class(cosmic::style::Button::Suggested);
-    if !args.capture_sources.is_empty() {
-        share_button = share_button.on_press(Msg::Share);
-    }
-
-    let unknown = fl!("unknown-application");
-    let app_name = args.app_name.as_deref().unwrap_or(&unknown);
-
-    let control = sources_view(
-        &portal.screencast_tab_model,
-        &args.outputs,
-        &args.toplevels,
-        &args.capture_sources,
-        Msg::ActivateTab,
-        Msg::SelectOutput,
-        Msg::SelectToplevel,
-    );
-    autosize::autosize(
-        KeyboardWrapper::new(
-            widget::dialog()
-                .title(fl!("share-screen"))
-                // TODO adjust text for multiple select, types?
-                .body(fl!("share-screen", "description", app_name = app_name))
-                .secondary_action(cancel_button)
-                .primary_action(share_button)
-                .control(control),
-            |key, _| match key {
-                Key::Named(Named::Enter) => Some(Msg::Share),
-                Key::Named(Named::Escape) => Some(Msg::Cancel),
-                _ => None,
-            },
-        ),
-        SCREENCAST_WIDGET_ID.clone(),
-    )
-    .max_width(572.)
-    .max_height(884.)
-    .min_width(1.)
-    .min_height(1.)
-    .into()
 }
